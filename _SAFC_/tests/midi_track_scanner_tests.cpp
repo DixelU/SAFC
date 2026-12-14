@@ -348,6 +348,28 @@ int main()
 			require(raw.resume_at == nullptr && raw.tracks.size() == 16, "All sixteen tracks are clean");
 			for (auto& t : raw.tracks) require(t.event_count > 0 && t.note_on_count > 0, "Counts recorded");
 
+			// An extra zero-delta EOT inside the declared size is harmless. A
+			// different four-byte suffix must still fall back at this track.
+			{
+				auto bytes = clean.bytes;
+				const auto h = clean.headers[3];
+				const auto end = clean.headers[4];
+				const auto length = end - h - 8 + 4;
+				for (int i = 0; i < 4; ++i)
+					bytes[h + 7 - i] = static_cast<u8>(length >> (8 * i));
+				bytes.insert(bytes.begin() + end, {0, 0xFF, 0x2F, 0});
+				auto indexed = options;
+				indexed.min_checkpoint_bytes = indexed.max_checkpoint_bytes = 4096;
+				const auto r = safc::scan_midi_tracks(bytes.data() + 14, bytes.data() + bytes.size(), indexed);
+				require(!r.resume_at && r.tracks.size() == 16, "Duplicate EOT keeps the whole file indexed");
+				require(r.tracks[3].end == bytes.data() + end && !r.tracks[3].checkpoints.empty() &&
+					!r.tracks[4].checkpoints.empty(), "Checkpoints survive on and after the padded track");
+				expect_same_as_legacy(bytes, options, "Duplicate EOT keeps the serial track bounds");
+
+				bytes[end + 2] = 0x01;
+				auto bad = safc::scan_midi_tracks(bytes.data() + 14, bytes.data() + bytes.size(), options);
+				require(bad.resume_at == bytes.data() + h, "Other trailing events still stop the clean prefix");
+			}
 			// Declared length too large: that track and all after go to the serial walk.
 			{
 				auto bytes = clean.bytes;

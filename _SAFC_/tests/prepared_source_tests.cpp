@@ -100,7 +100,7 @@ struct ref_event
 };
 
 // Port of simple_player::parser_thread_func over all tracks: every channel
-// event in tick order (events sharing a tick: any order).
+// event in tick order, retaining track and file order on ties.
 std::vector<ref_event> reference_stream(const std::vector<u8>& file)
 {
 	struct cursor { const u8* p; const u8* e; u64 tick; u8 rsb; };
@@ -164,16 +164,9 @@ std::vector<ref_event> drain(prepared_midi_event_source& source, std::vector<u64
 	return out;
 }
 
-// Same events per tick, ignoring the order inside a tick.
-void expect_same_stream(std::vector<ref_event> a, std::vector<ref_event> b, const char* message)
+void expect_same_stream(const std::vector<ref_event>& a, const std::vector<ref_event>& b, const char* message)
 {
 	require(a.size() == b.size(), message);
-	auto by_tick_then_key = [](const ref_event& x, const ref_event& y)
-	{
-		return x.tick != y.tick ? x.tick < y.tick : x.key_tuple() < y.key_tuple();
-	};
-	std::sort(a.begin(), a.end(), by_tick_then_key);
-	std::sort(b.begin(), b.end(), by_tick_then_key);
 	for (std::size_t i = 0; i < a.size(); ++i)
 		require(a[i].tick == b[i].tick && a[i].key_tuple() == b[i].key_tuple(), message);
 }

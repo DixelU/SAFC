@@ -29,6 +29,10 @@ class timed_event_queue
 	dixelu::buffered_queue_spsc<boundary, 256> boundaries;
 
 	alignas(64) std::atomic<std::size_t> published{0};
+
+	// Only the producer advances this cursor. Keep its hot state off the
+	// cache line the consumer polls and publish each event with one store.
+	alignas(64) std::size_t written = 0;
 	page* tail = nullptr;
 	Stamp last_stamp{};
 
@@ -44,7 +48,7 @@ public:
 
 	void push(Stamp stamp, Event event)
 	{
-		const auto index = published.load(std::memory_order_relaxed);
+		const auto index = written;
 		const auto slot = index % page_size;
 		if (slot == 0)
 			tail = &pages.emplace();
@@ -54,7 +58,7 @@ public:
 			last_stamp = stamp;
 		}
 		(*tail)[slot] = event;
-		published.store(index + 1, std::memory_order_release);
+		published.store(++written, std::memory_order_release);
 	}
 
 	// The span remains valid until its page is consumed. The producer only
@@ -99,6 +103,7 @@ public:
 		boundaries.clear();
 		pages.clear();
 		tail = nullptr;
+		written = 0;
 		published.store(0, std::memory_order_relaxed);
 		consumed.store(0, std::memory_order_relaxed);
 	}

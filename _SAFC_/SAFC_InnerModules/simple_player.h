@@ -110,7 +110,10 @@ struct simple_player
 		using note_list = std::list<seek_held_note>;
 		using note_iterator = note_list::iterator;
 
+		// Reuse nodes and per-key stacks throughout a seek. Dense passages
+		// often strike and release the same key thousands of times.
 		note_list active;
+		note_list spare;
 		std::unordered_map<uint64_t, std::vector<note_iterator>> pending;
 
 		static uint64_t identity(uint8_t key, size_t track_index, uint8_t channel)
@@ -122,10 +125,12 @@ struct simple_player
 		void note_on(uint8_t key, uint64_t time_us, size_t track_index,
 			uint8_t channel, uint8_t velocity)
 		{
-			active.push_back({time_us, track_index, key, channel, velocity});
-			auto note = active.end();
-			--note;
-			pending[identity(key, track_index, channel)].push_back(note);
+			if (spare.empty())
+				active.emplace_back();
+			else
+				active.splice(active.end(), spare, spare.begin());
+			active.back() = {time_us, track_index, key, channel, velocity};
+			pending[identity(key, track_index, channel)].push_back(std::prev(active.end()));
 		}
 
 		void note_off(uint8_t key, size_t track_index, uint8_t channel)
@@ -133,10 +138,8 @@ struct simple_player
 			auto found = pending.find(identity(key, track_index, channel));
 			if (found == pending.end() || found->second.empty())
 				return;
-			active.erase(found->second.back());
+			spare.splice(spare.end(), active, found->second.back());
 			found->second.pop_back();
-			if (found->second.empty())
-				pending.erase(found);
 		}
 	};
 
@@ -149,6 +152,18 @@ struct simple_player
 		uint8_t rsb; // running status byte
 		bool done;
 
+		std::span<const safc::midi_scan_checkpoint::held_note> held;
+		std::span<const safc::midi_scan_checkpoint::state_entry> controls;
+
+		// Checkpoint events precede the unread suffix of this same track.
+		tick_type next_tick() const
+		{
+			auto tick = next_event_tick;
+			if (!held.empty()) tick = (std::min)(tick, held.front().start_tick);
+			if (!controls.empty()) tick = (std::min)(tick, controls.front().tick);
+			return tick;
+		}
+
 		void init(const track_info& track)
 		{
 			position = track.begining;
@@ -157,6 +172,8 @@ struct simple_player
 			next_event_tick = 0;
 			rsb = 0;
 			done = false;
+			held = {};
+			controls = {};
 		}
 	};
 
@@ -164,12 +181,15 @@ struct simple_player
 	{
 		tick_type tick;
 		size_t track_index;
-		bool operator>(const track_event_ref& other) const { return tick > other.tick; }
+		// Equal ticks follow file order, independent of which tracks finished
+		// or where each track resumed after a seek.
+		bool operator>(const track_event_ref& other) const
+		{
+			return tick != other.tick ? tick > other.tick : track_index > other.track_index;
+		}
 	};
 
-	// Custom min-heap for track event scheduling.
-	// replace_top() merges pop+push into one sift-down: O(log n) instead of O(2 log n).
-	// Used in the parser inner loop where every event does pop+push.
+	// replace_top() merges pop+push into one sift-down per track run.
 	struct track_event_heap
 	{
 		std::vector<track_event_ref> data;
@@ -200,7 +220,6 @@ struct simple_player
 		}
 
 	private:
-		// operator> is tick > other.tick; min-heap: parent.tick <= child.tick
 		void sift_up(size_t i)
 		{
 			while (i > 0)
@@ -318,8 +337,8 @@ struct simple_player
 	{
 		std::vector<track_info> tracks;
 		// Seek index, one ascending list per track (empty when the track was
-		// walked serially). A seek fast-forwards from the latest checkpoint at
-		// or before the target instead of from the start of the file.
+		// walked serially). A seek resumes at the latest checkpoint strictly
+		// before the first audible timestamp.
 		std::vector<std::vector<safc::midi_scan_checkpoint>> checkpoints;
 		std::map<uint64_t, uint32_t> tempo_tmp;
 		std::vector<std::pair<uint64_t, uint64_t>> time_map_mcsecs;
@@ -1085,80 +1104,34 @@ struct simple_player
 		state.track_states.resize(info.tracks.size());
 		const size_t real_track_count = info.tracks.size();
 
-		// Seek index. A track whose latest checkpoint lies at or before the
-		// target starts there: the checkpoint's held notes seed the tracker and
-		// its channel state is replayed at the original ticks through a virtual
-		// track in the heap, so later real events still override it in order.
-		struct virtual_track
-		{
-			const std::vector<safc::midi_scan_checkpoint::state_entry>* entries;
-			size_t cursor;
-		};
-		struct seeded_note
-		{
-			tick_type start_tick;
-			size_t track_index;
-			uint8_t key;
-			uint8_t channel;
-			uint8_t velocity;
-		};
-
-		std::vector<virtual_track> virtual_tracks;
-		std::vector<seeded_note> seeded_notes;
-		const tick_type seek_target_tick = fast_forwarding ? microseconds_to_tick(skip_to_us) : 0;
-
 		for (size_t i = 0; i < real_track_count; ++i)
 		{
 			auto& track = state.track_states[i];
 			track.init(info.tracks[i]);
 			tick_type base_tick = 0;
 
-			if (fast_forwarding && i < info.checkpoints.size() && !info.checkpoints[i].empty())
+			if (fast_forwarding && i < info.checkpoints.size())
 			{
-				const auto& checkpoints = info.checkpoints[i];
-				auto next = std::upper_bound(checkpoints.begin(), checkpoints.end(), seek_target_tick,
-					[](tick_type target, const safc::midi_scan_checkpoint& checkpoint)
+				if (const auto* checkpoint = safc::checkpoint_before(info.checkpoints[i], skip_to_us,
+					[this](tick_type tick) { return tick_to_microseconds(tick); }))
 				{
-					return target < checkpoint.tick;
-				});
-
-				if (next != checkpoints.begin())
-				{
-					const auto& checkpoint = *std::prev(next);
-					track.position = checkpoint.position;
-					track.rsb = checkpoint.running_status;
-					base_tick = checkpoint.tick;
-
-					for (const auto& note : checkpoint.held)
-						seeded_notes.push_back({note.start_tick, i, note.key, note.channel, note.velocity});
-
-					if (!checkpoint.state.empty())
-						virtual_tracks.push_back({&checkpoint.state, 0});
+					track.position = checkpoint->position;
+					track.rsb = checkpoint->running_status;
+					base_tick = checkpoint->tick;
+					track.held = checkpoint->held;
+					track.controls = checkpoint->state;
 				}
 			}
 
 			if (track.position < track.end)
 			{
 				track.next_event_tick = base_tick + get_vlv(track.position, track.end);
-				event_queue.push({track.next_event_tick, i});
+				event_queue.push({track.next_tick(), i});
 			}
 			else
 			{
 				track.done = true;
 			}
-		}
-
-		for (size_t v = 0; v < virtual_tracks.size(); ++v)
-			event_queue.push({virtual_tracks[v].entries->front().tick, real_track_count + v});
-
-		if (!seeded_notes.empty())
-		{
-			// Per-key visual lists and the tracker's stacks expect note-on order.
-			std::stable_sort(seeded_notes.begin(), seeded_notes.end(),
-				[](const seeded_note& a, const seeded_note& b) { return a.start_tick < b.start_tick; });
-			for (const auto& note : seeded_notes)
-				held_notes.note_on(note.key, tick_to_microseconds(note.start_tick),
-					note.track_index, note.channel, note.velocity);
 		}
 
 		state.active_tracks = info.tracks.size();
@@ -1219,29 +1192,25 @@ struct simple_player
 				auto ref = event_queue.top();
 				// pop/replace_top deferred until the end of this track's run
 
-				if (ref.track_index >= real_track_count)
+				auto& track = state.track_states[ref.track_index];
+				if (fast_forwarding && (!track.held.empty() || !track.controls.empty()))
 				{
-					// Channel state from a seek checkpoint, at the ticks it was
-					// set. Present only while fast-forwarding; it belongs at the
-					// seek boundary like every other reconstructed state.
-					auto& source = virtual_tracks[ref.track_index - real_track_count];
-					const auto& entries = *source.entries;
-					while (source.cursor < entries.size() && entries[source.cursor].tick == batch_tick)
+					// Replay the checkpoint in the same merge as live data. Notes
+					// from different tracks can span different checkpoint times.
+					while (!track.held.empty() && track.held.front().start_tick == batch_tick)
 					{
-						state.send_buffer.push({fast_forwarding ? skip_to_us : batch_time_us, batch_tick},
-							entries[source.cursor].message);
-						++source.cursor;
+						const auto& note = track.held.front();
+						held_notes.note_on(note.key, batch_time_us, ref.track_index, note.channel, note.velocity);
+						track.held = track.held.subspan(1);
 					}
-
-					if (source.cursor < entries.size())
-						event_queue.replace_top({entries[source.cursor].tick, ref.track_index});
-					else
-						event_queue.pop();
-
+					while (!track.controls.empty() && track.controls.front().tick == batch_tick)
+					{
+						state.send_buffer.push({skip_to_us, batch_tick}, track.controls.front().message);
+						track.controls = track.controls.subspan(1);
+					}
+					event_queue.replace_top({track.next_tick(), ref.track_index});
 					continue;
 				}
-
-				auto& track = state.track_states[ref.track_index];
 
 				if (track.done || track.position >= track.end)
 				{
@@ -2986,6 +2955,13 @@ private:
 	void complete_fast_forward(uint64_t position_us, bool pause_after_seek,
 		seek_note_tracker* held_notes = nullptr)
 	{
+		// Release the seek cache before starting the playback clock.
+		if (held_notes)
+		{
+			held_notes->pending.clear();
+			held_notes->spare.clear();
+		}
+
 		state.current_time_us = position_us;
 		state.sender_position_us.store(position_us, std::memory_order_release);
 		state.parsed_up_to_us.store(position_us, std::memory_order_release);
@@ -3022,7 +2998,6 @@ private:
 					static_cast<uint8_t>(0x90 | (note.channel & 0x0F)),
 					note.key, note.velocity));
 			held_notes->active.clear();
-			held_notes->pending.clear();
 		}
 	}
 
@@ -3097,35 +3072,6 @@ private:
 			GetProcAddress(moduleHandle, "SendDirectData"));
 		if (direct_send)
 			short_msg = direct_send;
-	}
-
-	// Inverse of tick_to_microseconds over the tempo map: the latest tick whose
-	// time is at or before time_us. Used to pick seek checkpoints.
-	tick_type microseconds_to_tick(uint64_t time_us) const
-	{
-		if (info.ppq == 0)
-			return 0;
-		const uint64_t default_tick = (time_us * info.ppq) / 500000ULL;
-		if (info.time_map_mcsecs.empty())
-			return default_tick;
-
-		auto it = std::upper_bound(
-			info.time_map_mcsecs.begin(),
-			info.time_map_mcsecs.end(),
-			time_us,
-			[](uint64_t t, const std::pair<uint64_t, uint64_t>& entry)
-		{
-			return t < entry.second;
-		});
-		if (it == info.time_map_mcsecs.begin())
-			return default_tick;
-
-		--it;
-		auto tempo_it = info.tempo_tmp.find(it->first);
-		const uint64_t tempo = (tempo_it != info.tempo_tmp.end()) ? tempo_it->second : 500000;
-		if (tempo == 0)
-			return it->first;
-		return it->first + ((time_us - it->second) * info.ppq) / tempo;
 	}
 
 	SIMPLE_PLAYER_FORCE_NO_INLINE void update_tempo_cache_at(size_t index) const
