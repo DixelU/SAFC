@@ -358,23 +358,20 @@ std::size_t syncore_output::try_send_short_messages(
 		last = syncore_send_result::unavailable;
 		return 0;
 	}
-	std::size_t sent = 0;
-	for (const auto message : messages)
+	safsyn::MidiEnqueueResult result = safsyn::MidiEnqueueResult::Queued;
+	std::size_t sent =
+		synth->try_send_short_messages(messages, tick, due, result);
+	switch (result)
 	{
-		switch (synth->try_send_short_message(message, tick, due))
-		{
-		case safsyn::MidiEnqueueResult::Queued:
-			++sent;
-			continue;
-		case safsyn::MidiEnqueueResult::Full:
-			last = syncore_send_result::full;
-			return sent;
-		case safsyn::MidiEnqueueResult::Unavailable:
-			last = syncore_send_result::unavailable;
-			return sent;
-		}
+	case safsyn::MidiEnqueueResult::Queued:
+		last = syncore_send_result::queued;
+		break;
+	case safsyn::MidiEnqueueResult::Full:
+		last = syncore_send_result::full;
+		break;
+	case safsyn::MidiEnqueueResult::Unavailable:
 		last = syncore_send_result::unavailable;
-		return sent;
+		break;
 	}
 	return sent;
 #else
