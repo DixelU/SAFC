@@ -174,6 +174,33 @@ Debug/Release and x64/x86 are available. x86 maps to the `Win32` output director
 The project uses the v145 toolset and the latest installed Windows SDK.
 Both build systems embed the same icon and version resource.
 
+### SAFOR export
+
+Select a MIDI in **Project**, click **SAFOR...** under **Selected MIDI**, choose
+a mode and click **Export MIDI...**. The export reads the original file without
+applying project edits. You can cancel it from the project status area.
+The destination is replaced only when the export finishes.
+
+The built-in processor is adapted from [SAFOR 1.6.0](https://github.com/DixelU/SAFOR/tree/088bbfdddbc894b21b63bdd3b89367355e99371f).
+It accepts standard format 0 and 1 MIDIs and writes a format 1 MIDI with one
+track per surviving source track and channel pair. **Only notes and tempo
+changes are exported.** Controllers, instruments, text, pitch bends and SysEx
+are discarded. Playback and video overlap settings are independent.
+
+| Mode | Effect |
+| --- | --- |
+| Remove overlaps | Resolve notes that start on the same tick and key across tracks and channels. A replacement inherits the loudest velocity it covers. |
+| Remove overlaps and sustains | Also trim covered portions of held notes. A covered note can resume at velocity 1 when it becomes visible again. |
+| Filter by velocity only | Keep notes at or above the chosen velocity, including overlaps. |
+
+Run the same export from the command line with a separate output path.
+
+```text
+SAFC.exe --safor input.mid output.mid
+SAFC.exe --safor input.mid output.mid --sustains
+SAFC.exe --safor input.mid output.mid --velocity 40
+```
+
 ### JSON command line
 
 Passing a JSON configuration runs the processing workflow without creating the

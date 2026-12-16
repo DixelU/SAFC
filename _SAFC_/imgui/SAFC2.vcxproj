@@ -149,6 +149,7 @@
     <ClCompile Include="..\JSON\JSONValue.cpp" />
     <ClCompile Include="..\app\project_model.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\midi_editor_tools.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\safor.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\compressed_midi_event_source.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\prepared_midi_event_source.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\simple_player_video_export.cpp" />
@@ -267,6 +268,7 @@
     <ClInclude Include="..\SAFC_InnerModules\single_midi_info_collector.h" />
     <ClInclude Include="..\SAFC_InnerModules\single_midi_processor_2.h" />
     <ClInclude Include="..\SAFC_InnerModules\single_midi_processor_lean.h" />
+    <ClInclude Include="..\SAFC_InnerModules\safor.h" />
     <ClInclude Include="..\SAFC_InnerModules\syncore_output.h" />
   </ItemGroup>
   <ItemGroup Condition="'$(SAFCEnableSYNCore)' == 'true'">

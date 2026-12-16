@@ -1611,6 +1611,12 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 		if (!smoke && !workflows && argc > 1)
 		{
 			const std::wstring argument = argv[1];
+			if (argument == L"--safor")
+			{
+				cli = true;
+				attach_command_line_console();
+				return ui::run_safor_cli({argv + 2, static_cast<std::size_t>(argc - 2)});
+			}
 			auto extension = std::filesystem::path(argument).extension().wstring();
 			std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
 			cli = extension == L".json" || argument == L"--help" || argument == L"/?" || argument == L"-?" ||

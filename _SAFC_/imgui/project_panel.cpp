@@ -81,6 +81,46 @@ std::size_t project_panel::copy_processing_settings(const file_settings& file)
 	return copied;
 }
 
+void project_panel::draw_safor_export(const file_settings& file)
+{
+	if (action_button("SAFOR..."))
+		ImGui::OpenPopup("SAFOR export");
+	ImGui::SetItemTooltip("Export a separate MIDI with overlaps or quiet notes removed.");
+	if (!ImGui::BeginPopup("SAFOR export"))
+		return;
+
+	ImGui::SeparatorText("SAFOR");
+	ImGui::TextUnformatted("Uses the original MIDI without project edits.\nOnly notes and tempo changes are exported.");
+	ImGui::RadioButton("Remove overlaps", &safor_mode_, 0);
+	ImGui::RadioButton("Remove overlaps and sustains", &safor_mode_, 1);
+	ImGui::RadioButton("Filter by velocity only", &safor_mode_, 2);
+	if (safor_mode_ == 2)
+		ImGui::SliderInt("Minimum velocity", &safor_velocity_, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp);
+
+	if (action_button("Export MIDI...") && dialogs_.save_midi)
+	{
+		constexpr const wchar_t* suffixes[] = {L".OR.mid", L".SOR.mid", L".AR.mid"};
+		try
+		{
+			const auto path = dialogs_.save_midi(file.filename + suffixes[safor_mode_]);
+			if (!path.empty())
+			{
+				const safor::options settings{
+					static_cast<safor::mode>(safor_mode_), static_cast<std::uint8_t>(safor_velocity_)};
+				if (!project_.start_safor(focused_, path, settings))
+					notice_ = "Cannot start SAFOR while the project is busy.";
+				ImGui::CloseCurrentPopup();
+			}
+		}
+		catch (const std::exception& error)
+		{
+			notice_ = error.what();
+			ImGui::CloseCurrentPopup();
+		}
+	}
+	ImGui::EndPopup();
+}
+
 void project_panel::properties(file_settings& file)
 {
 	ImGui::SeparatorText("Selected MIDI");
@@ -111,6 +151,10 @@ void project_panel::properties(file_settings& file)
 		if (show_analysis)
 			show_analysis();
 	}
+	const float available = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - ImGui::GetItemRectMax().x;
+	if (available > ImGui::CalcTextSize("SAFOR...").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x)
+		ImGui::SameLine();
+	draw_safor_export(file);
 	if (ImGui::BeginTable("File timing", 2, ImGuiTableFlags_SizingStretchSame))
 	{
 		auto scalar = [](const char* label, ImGuiDataType type, void* value, const char* format = nullptr)
@@ -547,7 +591,7 @@ void project_panel::draw_status()
 		if (p.busy)
 		{
 			ImGui::SameLine();
-			if (ImGui::Button(p.cancelling ? "Cancelling..." : "Cancel merge"))
+			if (ImGui::Button(p.cancelling ? "Cancelling..." : p.safor_export ? "Cancel SAFOR" : "Cancel merge"))
 				project_.cancel_merge();
 			// A negative fraction marks a phase without measured progress.
 			if (p.fraction < 0)

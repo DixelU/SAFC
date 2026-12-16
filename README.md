@@ -22,6 +22,10 @@ available before building.
 
 The CMake target `SAFC` builds the Dear ImGui application. `SAFCImGui` runs the same application at the preview-era executable path.
 
+To export a MIDI with overlaps removed, select it in **Project** and choose
+**SAFOR...**. The [SAFOR export guide](./_SAFC_/imgui/README.md#safor-export)
+also covers sustain removal, velocity filtering and command-line use.
+
 ## Visual Studio / MSBuild
 
 Open `SAFC2.sln` in Visual Studio 2026 with the C++ desktop workload, v145 toolset, and Windows SDK.

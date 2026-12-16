@@ -1,5 +1,6 @@
 #pragma once
 #include "../app/project_model.h"
+#include "../SAFC_InnerModules/safor.h"
 #include "preferences.h"
 #include <memory>
 #include <string>
@@ -9,7 +10,7 @@ namespace safc::imgui_ui
 {
 struct merge_progress
 {
-	bool busy = false, cancelling = false;
+	bool busy = false, cancelling = false, safor_export = false;
 	// Overall fraction of the input bytes processed; negative while merging or
 	// assembling output, whose progress is not measured.
 	float fraction = 0;
@@ -43,6 +44,7 @@ public:
 	file_settings* find(std::uint64_t);
 	void remove(const std::vector<std::uint64_t>&);
 	bool start_merge();
+	bool start_safor(std::uint64_t id, const std::wstring& output, safor::options settings);
 	void cancel_merge();
 	merge_progress progress() const;
 	void shutdown();

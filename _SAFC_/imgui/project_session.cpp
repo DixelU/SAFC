@@ -79,6 +79,7 @@ struct project_session::impl
 	std::wstring default_save_path;
 	application_preferences defaults;
 	merge_progress progress;
+	std::chrono::steady_clock::time_point safor_started;
 	std::string message;
 	std::shared_ptr<midi_collection_threaded_merger> active;
 
@@ -281,6 +282,48 @@ void project_session::remove(const std::vector<std::uint64_t>& ids)
 
 	data.set_global_ppqn();
 	update_default_save_path();
+}
+
+bool project_session::start_safor(std::uint64_t id, const std::wstring& output, safor::options settings)
+{
+	const auto* source = find(id);
+	if (!source || output.empty() || loading() || merging())
+		return false;
+	for (const auto& file : data.files)
+		if (same_path(file.filename, output))
+			throw std::invalid_argument("SAFOR output must not replace a project input.");
+
+	// Share the project worker so shutdown, cancellation and queued file additions
+	// behave exactly as during a merge. Only the original selected path is needed.
+	if (state_->merger.joinable())
+		state_->merger.join();
+	std::lock_guard lock(state_->mutex);
+	state_->safor_started = std::chrono::steady_clock::now();
+	state_->merger = std::jthread([s = state_.get(), input = source->filename, output, settings](std::stop_token stop)
+	{
+		try
+		{
+			const auto counts = safor::process(
+				input, output, settings, stop, [s](const char* stage) { s->status(stage); });
+			s->status("SAFOR complete. " + std::to_string(counts.input_notes) + " notes in, " +
+				std::to_string(counts.output_notes) + " out. " + utf8_path(output));
+		}
+		catch (const std::exception& error)
+		{
+			s->status(stop.stop_requested() ? "SAFOR cancelled" : "SAFOR failed",
+				stop.stop_requested() ? "" : error.what());
+		}
+		std::lock_guard finished(s->mutex);
+		s->progress.busy = false;
+		s->progress.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - s->safor_started).count();
+		s->merging.store(false, std::memory_order_release);
+	});
+	state_->progress = {};
+	state_->progress.busy = true;
+	state_->progress.safor_export = true;
+	state_->progress.fraction = -1.f;
+	state_->merging.store(true, std::memory_order_release);
+	return true;
 }
 
 bool project_session::start_merge()
@@ -567,11 +610,18 @@ bool project_session::start_merge()
 void project_session::cancel_merge()
 {
 	state_->merger.request_stop();
+	std::lock_guard lock(state_->mutex);
+	if (state_->progress.safor_export && state_->progress.busy)
+		state_->progress.cancelling = true;
 }
 merge_progress project_session::progress() const
 {
 	std::lock_guard lock(state_->mutex);
-	return state_->progress;
+	auto progress = state_->progress;
+	if (progress.safor_export && progress.busy)
+		progress.seconds =
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - state_->safor_started).count();
+	return progress;
 }
 void project_session::shutdown()
 {

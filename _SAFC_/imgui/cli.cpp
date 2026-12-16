@@ -5,6 +5,7 @@
 #include "cli.h"
 #include "project_session.h"
 #include "../JSON/JSON.h"
+#include "../SAFC_InnerModules/safor.h"
 
 #include <algorithm>
 #include <charconv>
@@ -304,7 +305,12 @@ const char* cli_help()
 	return R"(SAFC ImGui command-line MIDI processing
 
 Usage: SAFC.exe "C:\configs\merge.json"
+       SAFC.exe --safor input.mid output.mid [--sustains | --velocity 0..127]
 Help: --help, /help, -?, /?
+
+SAFOR exports notes and tempos only. It removes overlaps by default.
+--sustains also trims covered notes. --velocity keeps notes at or above
+the threshold and skips overlap removal. Use a separate output path.
 
 The UTF-8 JSON config uses the same processing core as the ImGui project.
 Relative paths resolve from the current working directory. Normal CLI runs
@@ -489,6 +495,31 @@ void load_cli_config(const std::wstring& path, project_session& project, bool lo
 			file.*member = state;
 	}
 	project.data.save_path = std::move(output);
+}
+
+int run_safor_cli(std::span<const wchar_t* const> arguments)
+{
+	safor::options settings;
+	if (arguments.size() == 3 && std::wstring_view(arguments[2]) == L"--sustains")
+		settings.operation = safor::mode::sustains;
+	else if (arguments.size() == 4 && std::wstring_view(arguments[2]) == L"--velocity")
+	{
+		const std::wstring_view value(arguments[3]);
+		const int velocity = !value.empty() && value.size() <= 3 && value.find_first_not_of(L"0123456789") == value.npos
+			? std::stoi(arguments[3]) : -1;
+		if (velocity < 0 || velocity > 127)
+			throw std::invalid_argument("SAFOR velocity must be an integer in 0..127.");
+		settings = {safor::mode::velocity, static_cast<std::uint8_t>(velocity)};
+	}
+	else if (arguments.size() != 2)
+		throw std::invalid_argument("Usage: SAFC.exe --safor input.mid output.mid [--sustains | --velocity 0..127]");
+
+	const auto began = std::chrono::steady_clock::now();
+	const auto counts = safor::process(arguments[0], arguments[1], settings);
+	const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+	std::cout << "SAFOR: " << counts.input_notes << " notes in, " << counts.output_notes << " out in " << seconds
+			  << " seconds.\n" << std::flush;
+	return 0;
 }
 
 int run_cli(const std::wstring& argument, bool load_preferences)
