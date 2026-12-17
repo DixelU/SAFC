@@ -21,6 +21,7 @@
 #include <queue>
 
 #include <memory_mapped_file_reader.h>
+#include <immintrin.h>
 
 #include "single_midi_processor_2.h"
 #include "single_midi_info_collector.h"
@@ -139,6 +140,15 @@ struct midi_editor
 		std::vector<note_id_type> ids;
 		std::unordered_set<note_id_type> stale_ids;
 		std::size_t live_count = 0;
+		// Monotonic stamp shared by every selection instance, so a frontend can
+		// tell whether its cached selected flags are still current.
+		std::uint64_t version = 0;
+
+		static std::uint64_t next_version()
+		{
+			static std::atomic<std::uint64_t> counter{1};
+			return counter.fetch_add(1, std::memory_order_relaxed);
+		}
 
 		bool contains(note_id_type id) const
 		{
@@ -161,10 +171,11 @@ struct midi_editor
 				return;
 
 			bits[word] |= mask;
-			if (!stale_ids.erase(id))
+			if (stale_ids.empty() || !stale_ids.erase(id))
 				ids.push_back(id);
 
 			++live_count;
+			version = next_version();
 		}
 
 		std::size_t erase(note_id_type id)
@@ -180,16 +191,20 @@ struct midi_editor
 			bits[word] &= ~mask;
 			--live_count;
 			stale_ids.insert(id);
+			version = next_version();
 
 			return 1;
 		}
 
 		void clear()
 		{
+			if (bits.empty() && ids.empty() && stale_ids.empty() && live_count == 0)
+				return;
 			bits.clear();
 			ids.clear();
 			stale_ids.clear();
 			live_count = 0;
+			version = next_version();
 		}
 
 		void compact()
@@ -229,6 +244,7 @@ struct midi_editor
 			ids.swap(other.ids);
 			stale_ids.swap(other.stale_ids);
 			std::swap(live_count, other.live_count);
+			std::swap(version, other.version);
 		}
 	};
 
@@ -1108,14 +1124,13 @@ private:
 	std::map<std::uint16_t, track_info> tracks;
 
 	// Sorted-base query acceleration (rebuilt after loading):
-	// any note intersecting [a, b) must start in [a - max_typical_length, b),
-	// except the few outliers longer than that, kept in a side list.
-	// The dense id->base-index table costs four bytes per loaded note. Sparse
+	// block_max_end frees range scans from walking back a worst-case note length,
+	// and the per-track index lets a one-track view skip other tracks entirely.
+	// The dense id->base-index table costs eight bytes per loaded note. Sparse
 	// edit state costs memory only for notes touched in this session.
 	mutable bool notes_order_dirty = true;
-	mutable tick_type max_typical_length = 0;
 	mutable tick_type cached_max_end_tick = 0;
-	mutable std::vector<std::size_t> long_note_indices;
+	mutable std::unordered_map<std::uint16_t, std::vector<std::uint32_t>> base_indices_by_track;
 
 	// Tempo map captured from the source file (tick, microseconds per quarter note).
 	// Used for time computations only; the events themselves live in raw_track_events.
@@ -1404,6 +1419,8 @@ public:
 		is_dirty = false;
 		notes_storage = std::make_shared<loaded_note_data>();
 		edited_notes.clear();
+		notes_order_dirty = true;
+		base_indices_by_track.clear();
 		++note_generation;
 		suppressed_base_note_ids.clear();
 		base_note_index_by_id.clear();
@@ -1730,7 +1747,8 @@ public:
 	 */
 	std::vector<piano_note> get_notes_in_range(
 		tick_type start_tick, tick_type end_tick,
-		std::uint8_t key_low = 0, std::uint8_t key_high = 127) const
+		std::uint8_t key_low = 0, std::uint8_t key_high = 127,
+		std::uint16_t track_filter = all_tracks) const
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		std::vector<piano_note> result;
@@ -1739,7 +1757,7 @@ public:
 		{
 			if (note.key >= key_low && note.key <= key_high)
 				result.push_back(note);
-		});
+		}, track_filter);
 
 		if (!edited_notes.empty())
 			std::sort(result.begin(), result.end());
@@ -1763,10 +1781,9 @@ public:
 		result.clear();
 		for_each_note_intersecting(start_tick, end_tick, [&](const piano_note& note)
 		{
-			if (note.key >= key_low && note.key <= key_high &&
-				(track_filter == all_tracks || note.track_index == track_filter))
+			if (note.key >= key_low && note.key <= key_high)
 				result.push_back({note, selected_notes.contains(note.id)});
-		});
+		}, track_filter);
 		if (!edited_notes.empty())
 			std::sort(result.begin(), result.end(),
 				[](const display_note& a, const display_note& b) { return a.note < b.note; });
@@ -1787,20 +1804,63 @@ public:
 		std::uint8_t key_low = 0, std::uint8_t key_high = 127) const
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
+		ensure_note_order();
 		flags.assign(tracks.empty() ? 0 : std::size_t(tracks.rbegin()->first) + 1, 0);
-		std::size_t remaining = tracks.size();
-		for_each_note_intersecting(start_tick, end_tick, [&](const piano_note& note)
+		const auto& notes = base_notes();
+		const auto mark = [&](std::uint16_t track)
 		{
-			if (!remaining || note.key < key_low || note.key > key_high)
-				return;
-			if (note.track_index >= flags.size())
-				flags.resize(std::size_t(note.track_index) + 1, 0);
-			if (!flags[note.track_index])
+			if (track >= flags.size())
+				flags.resize(std::size_t(track) + 1, 0);
+			flags[track] = 1;
+		};
+
+		// One binary search per track for notes starting inside the view; the
+		// first matching note settles the track, so dense views stay cheap.
+		for (const auto& [track, indices] : base_indices_by_track)
+		{
+			if (track < flags.size() && flags[track])
+				continue;
+			auto it = std::lower_bound(indices.begin(), indices.end(), start_tick,
+				[&](std::uint32_t index, tick_type value) { return notes[index].start_tick < value; });
+			for (; it != indices.end(); ++it)
 			{
-				flags[note.track_index] = 1;
-				--remaining;
+				const auto& note = notes[*it];
+				if (note.start_tick >= end_tick)
+					break;
+				if (note.key < key_low || note.key > key_high ||
+					suppressed_base_note_ids.find(note.id) != suppressed_base_note_ids.end())
+					continue;
+				mark(track);
+				break;
 			}
-		});
+		}
+
+		// Notes held from before the view start.
+		const auto range_start = std::size_t(std::lower_bound(notes.begin(), notes.end(), start_tick,
+			[](const piano_note& note, tick_type value) { return note.start_tick < value; }) - notes.begin());
+		const auto block_size = loaded_note_data::block_size;
+		const auto& block_max_end = notes_storage->block_max_end;
+		for (std::size_t block = 0; block * block_size < range_start; ++block)
+		{
+			if (block >= block_max_end.size() || block_max_end[block] <= start_tick)
+				continue;
+			const auto begin = block * block_size;
+			const auto finish = std::min(range_start, begin + block_size);
+			for (auto i = begin; i < finish; ++i)
+			{
+				const auto& note = notes[i];
+				if (note.end_tick > start_tick && note.key >= key_low && note.key <= key_high &&
+					suppressed_base_note_ids.find(note.id) == suppressed_base_note_ids.end())
+					mark(note.track_index);
+			}
+		}
+
+		for (const auto& [_, note] : edited_notes)
+		{
+			if (note.start_tick < end_tick && note.end_tick > start_tick &&
+				note.key >= key_low && note.key <= key_high)
+				mark(note.track_index);
+		}
 	}
 
 	/**
@@ -2029,11 +2089,9 @@ public:
 		for_each_note_intersecting(tick, tick + 1,
 			[&](const piano_note& note)
 		{
-			if (note.key == key &&
-				(track_filter == all_tracks || note.track_index == track_filter) &&
-				(!found || *found < note))
+			if (note.key == key && (!found || *found < note))
 				found = &note;
-		});
+		}, track_filter);
 		if (!found)
 			return false;
 
@@ -2143,9 +2201,6 @@ public:
 		for_each_note_intersecting(tick, tick + 1,
 			[&](const piano_note& note)
 		{
-			if (track_filter != all_tracks && note.track_index != track_filter)
-				return;
-
 			if (note.key == key)
 			{
 				if (!found || out < note)
@@ -2154,7 +2209,7 @@ public:
 					found = true;
 				}
 			}
-		});
+		}, track_filter);
 
 		if (found || (!tick_tolerance && !key_tolerance))
 			return found;
@@ -2165,8 +2220,6 @@ public:
 		for_each_note_intersecting(lo_tick, hi_tick + 1,
 			[&](const piano_note& note)
 		{
-			if (track_filter != all_tracks && note.track_index != track_filter)
-				return;
 			if (std::abs(int(note.key) - int(key)) <= int(key_tolerance))
 			{
 				if (!found || out < note)
@@ -2175,7 +2228,7 @@ public:
 					found = true;
 				}
 			}
-		});
+		}, track_filter);
 
 		return found;
 	}
@@ -2200,8 +2253,6 @@ public:
 		for_each_note_intersecting(scan_from, tick + 1,
 			[&](const piano_note& note)
 		{
-			if (track_filter != all_tracks && note.track_index != track_filter)
-				return;
 			if (note.key != key || note.start_tick > tick)
 				return;
 			if (note.end_tick <= tick && note.start_tick < earliest_start)
@@ -2212,7 +2263,7 @@ public:
 				out = note;
 				found = true;
 			}
-		});
+		}, track_filter);
 
 		return found;
 	}
@@ -2582,9 +2633,6 @@ private:
 	void update_cached_bounds(const piano_note& note)
 	{
 		cached_max_end_tick = std::max(cached_max_end_tick, note.end_tick);
-		const auto threshold = tick_type(ppqn) * 16;
-		if (note.length() <= threshold)
-			max_typical_length = std::max(max_typical_length, note.length());
 	}
 
 	// Store a new value for an existing logical note. If it has returned exactly
@@ -2708,75 +2756,100 @@ private:
 			rebuild_base_note_index();
 		}
 
-		// Notes longer than the threshold go to a side list so that one long
-		// pad does not widen every scan window. If long notes are not rare in
-		// this file, fold them back in and accept the wider window instead of
-		// scanning a huge side list on every query.
-		const auto threshold = tick_type(ppqn) * 16;
-		long_note_indices.clear();
-		max_typical_length = 0;
 		cached_max_end_tick = 0;
-		notes_storage->block_max_end.assign((base_notes().size() + loaded_note_data::block_size - 1) / loaded_note_data::block_size, 0);
+		const auto blocks = (base_notes().size() + loaded_note_data::block_size - 1) / loaded_note_data::block_size;
+		notes_storage->block_max_end.assign(blocks, 0);
+		base_indices_by_track.clear();
+		base_indices_by_track.reserve(tracks.size() + 1);
 
 		for (std::size_t i = 0; i < base_notes().size(); ++i)
 		{
-			const auto length = base_notes()[i].length();
-			cached_max_end_tick = std::max(cached_max_end_tick, base_notes()[i].end_tick);
+			const auto& note = base_notes()[i];
+			cached_max_end_tick = std::max(cached_max_end_tick, note.end_tick);
 			auto& block_end = notes_storage->block_max_end[i / loaded_note_data::block_size];
-			block_end = std::max(block_end, base_notes()[i].end_tick);
-			if (length > threshold)
-				long_note_indices.push_back(i);
-			else
-				max_typical_length = std::max(max_typical_length, length);
-		}
-
-		if (long_note_indices.size() > base_notes().size() / 16 + 64)
-		{
-			long_note_indices.clear();
-			for (const auto& note : base_notes())
-				max_typical_length = std::max(max_typical_length, note.length());
+			block_end = std::max(block_end, note.end_tick);
+			base_indices_by_track[note.track_index].push_back(static_cast<std::uint32_t>(i));
 		}
 
 		notes_order_dirty = false;
 	}
 
 	/**
-	 * Visit every note intersecting [start, end), in draw order (long outliers
-	 * first — they started earlier — then start-tick order). Cost is
-	 * O(log N + notes near the range), not O(N). Requires editor_mutex.
+	 * Visit every note intersecting [start, end). Starts in [start, end) are
+	 * visited in start-tick order after the notes that started before start and
+	 * still sound; block_max_end skips whole blocks of already-ended notes, so a
+	 * long pad does not widen every query. A track filter uses the per-track
+	 * index instead of scanning other tracks' notes. Requires editor_mutex.
 	 */
 	template<typename func_type>
-	void for_each_note_intersecting(tick_type start, tick_type end, func_type&& fn) const
+	void for_each_note_intersecting(tick_type start, tick_type end, func_type&& fn,
+		std::uint16_t track_filter = all_tracks) const
 	{
 		ensure_note_order();
-
-		const auto scan_from = start > max_typical_length ? start - max_typical_length : 0;
-
-		// Outliers starting inside the scan window are reported by the main
-		// loop below, so only take the ones starting before it
-		for (const auto index : long_note_indices)
+		const auto& notes = base_notes();
+		const auto& block_max_end = notes_storage->block_max_end;
+		const auto block_size = loaded_note_data::block_size;
+		const auto suppressed = [&](note_id_type id)
 		{
-			const auto& note = base_notes()[index];
-			if (note.start_tick >= end)
-				break; // side list is start-sorted too
-			if (!suppressed_base_note_ids.count(note.id) &&
-				note.start_tick < scan_from && note.end_tick > start)
-				fn(note);
+			return suppressed_base_note_ids.find(id) != suppressed_base_note_ids.end();
+		};
+		const auto lower_bound_start = [&](tick_type value)
+		{
+			return std::size_t(std::lower_bound(notes.begin(), notes.end(), value,
+				[](const piano_note& note, tick_type t) { return note.start_tick < t; }) - notes.begin());
+		};
+		const auto range_start = lower_bound_start(start);
+
+		// Notes that started before the range and still sound: only blocks whose
+		// maximum end reaches past start can contain any.
+		for (std::size_t block = 0; block * block_size < range_start; ++block)
+		{
+			if (block >= block_max_end.size() || block_max_end[block] <= start)
+				continue;
+			const auto begin = block * block_size;
+			const auto finish = std::min(range_start, begin + block_size);
+			for (auto i = begin; i < finish; ++i)
+			{
+				const auto& note = notes[i];
+				if (note.end_tick > start &&
+					(track_filter == all_tracks || note.track_index == track_filter) && !suppressed(note.id))
+					fn(note);
+			}
 		}
 
-		auto it = std::lower_bound(base_notes().begin(), base_notes().end(), scan_from,
-			[](const piano_note& note, tick_type t) { return note.start_tick < t; });
-		for (; it != base_notes().end() && it->start_tick < end; ++it)
+		if (track_filter == all_tracks)
 		{
-			if (!suppressed_base_note_ids.count(it->id) && it->end_tick > start)
-				fn(*it);
+			for (auto i = range_start; i < notes.size() && notes[i].start_tick < end; ++i)
+			{
+				const auto& note = notes[i];
+				if (note.end_tick > start && !suppressed(note.id))
+					fn(note);
+			}
+		}
+		else if (const auto found = base_indices_by_track.find(track_filter); found != base_indices_by_track.end())
+		{
+			const auto& indices = found->second;
+			const auto first_index = std::size_t(std::lower_bound(indices.begin(), indices.end(), start,
+				[&](std::uint32_t index, tick_type value) { return notes[index].start_tick < value; }) -
+				indices.begin());
+			for (auto position = first_index; position < indices.size(); ++position)
+			{
+				if (position + 32 < indices.size())
+					_mm_prefetch(reinterpret_cast<const char*>(&notes[indices[position + 32]]), _MM_HINT_T0);
+				const auto& note = notes[indices[position]];
+				if (note.start_tick >= end)
+					break;
+				if (note.end_tick > start && !suppressed(note.id))
+					fn(note);
+			}
 		}
 
 		// Interactive edits are sparse and deliberately kept out of the giant
 		// sorted base vector. Scanning this overlay is proportional to edits in
 		// the current session, not to notes in the source file.
 		for (const auto& [_, note] : edited_notes)
-			if (note.start_tick < end && note.end_tick > start)
+			if (note.start_tick < end && note.end_tick > start &&
+				(track_filter == all_tracks || note.track_index == track_filter))
 				fn(note);
 	}
 
@@ -2956,8 +3029,6 @@ public:
 
 		for_each_note_intersecting(begin, end, [&](const piano_note& note)
 		{
-			if (track_filter != all_tracks && note.track_index != track_filter)
-				return;
 			if (note.key < key_begin || note.key > key_end)
 				return;
 
@@ -2965,7 +3036,7 @@ public:
 				selected_notes.erase(note.id);
 			else
 				selected_notes.insert(note.id);
-		});
+		}, track_filter);
 		selected_notes.compact();
 		return selected_notes.size();
 	}
@@ -3062,6 +3133,12 @@ public:
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		return selected_notes.size();
+	}
+
+	std::uint64_t get_selection_version() const
+	{
+		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
+		return selected_notes.version;
 	}
 
 	bool is_note_selected(note_id_type id) const
