@@ -1246,6 +1246,23 @@ struct editor_panel::impl
 
 		ImGui::EndDisabled();
 		ImGui::SameLine();
+		const auto history = document->get_history_stats();
+		const bool compactable = history.edited_notes || history.suppressed_notes || history.undo_steps ||
+			history.redo_steps;
+		ImGui::BeginDisabled(!compactable);
+		if (ImGui::Button("Compact history"))
+		{
+			const auto result = document->compact_history();
+			status = "History compacted: " + std::to_string(result.merged_notes) + " edits folded; " +
+				std::to_string(result.discarded_undo_steps + result.discarded_redo_steps) + " undo steps cleared.";
+		}
+		ImGui::EndDisabled();
+		ImGui::SetItemTooltip(
+			"Compact history: merge session edits into the score and clear Undo/Redo. Keeps notes and selection, "
+			"releases history memory and restores query speed; cannot be undone.\n"
+			"Session edits: %zu | Suppressed: %zu | Undo: %zu | Redo: %zu",
+			history.edited_notes, history.suppressed_notes, history.undo_steps, history.redo_steps);
+		ImGui::SameLine();
 		if (ImGui::Button("Copy"))
 			copy_selection(false);
 
@@ -2879,7 +2896,8 @@ struct editor_panel::impl
 				"Controller lane: left paints, right draws a ramp; a value set before the view enters from its "
 				"left edge.");
 			ImGui::TextWrapped(
-				"Ctrl+Z/Y undo/redo; Ctrl+C/X/V/B copy/cut/paste/duplicate; Ctrl+A/D select track/deselect; Shift+C "
+				"Ctrl+Z/Y undo/redo; Compact merges edits into the score and clears undo history; "
+				"Ctrl+C/X/V/B copy/cut/paste/duplicate; Ctrl+A/D select track/deselect; Shift+C "
 				"selects channel; Alt+C assigns channel. P/E/D/C/Y choose Draw/Select/Erase/Split/Playback. Arrows "
 				"move; Ctrl+Up/Down transposes octaves. Q quantizes; Ctrl+G glues overlapping or touching notes. "
 				"Space plays from view. Alt+U/Y/W/O opens Chopper/Flip/Claw/LFO with its last settings; Enter "

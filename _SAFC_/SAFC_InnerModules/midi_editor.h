@@ -1752,7 +1752,7 @@ public:
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		std::vector<piano_note> result;
-		for_each_note_intersecting(start_tick, end_tick,
+		for_each_base_note_intersecting(start_tick, end_tick,
 			[&](const piano_note& note)
 		{
 			if (note.key >= key_low && note.key <= key_high)
@@ -1760,7 +1760,17 @@ public:
 		}, track_filter);
 
 		if (!edited_notes.empty())
-			std::sort(result.begin(), result.end());
+		{
+			std::vector<piano_note> edits;
+			for_each_edited_note_intersecting(start_tick, end_tick,
+				[&](const piano_note& note)
+			{
+				if (note.key >= key_low && note.key <= key_high)
+					edits.push_back(note);
+			}, track_filter);
+			append_sorted_edits(result, edits,
+				[](const piano_note& a, const piano_note& b) { return a < b; });
+		}
 		return result;
 	}
 
@@ -1779,14 +1789,22 @@ public:
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		result.clear();
-		for_each_note_intersecting(start_tick, end_tick, [&](const piano_note& note)
+		for_each_base_note_intersecting(start_tick, end_tick, [&](const piano_note& note)
 		{
 			if (note.key >= key_low && note.key <= key_high)
 				result.push_back({note, selected_notes.contains(note.id)});
 		}, track_filter);
-		if (!edited_notes.empty())
-			std::sort(result.begin(), result.end(),
-				[](const display_note& a, const display_note& b) { return a.note < b.note; });
+		if (edited_notes.empty())
+			return;
+
+		std::vector<display_note> edits;
+		for_each_edited_note_intersecting(start_tick, end_tick, [&](const piano_note& note)
+		{
+			if (note.key >= key_low && note.key <= key_high)
+				edits.push_back({note, selected_notes.contains(note.id)});
+		}, track_filter);
+		append_sorted_edits(result, edits,
+			[](const display_note& a, const display_note& b) { return a.note < b.note; });
 	}
 
 	std::uint64_t get_note_generation() const
@@ -1813,6 +1831,11 @@ public:
 				flags.resize(std::size_t(track) + 1, 0);
 			flags[track] = 1;
 		};
+		const bool has_suppressed = !suppressed_base_note_ids.empty();
+		const auto is_suppressed = [&](note_id_type id)
+		{
+			return has_suppressed && suppressed_base_note_ids.find(id) != suppressed_base_note_ids.end();
+		};
 
 		// One binary search per track for notes starting inside the view; the
 		// first matching note settles the track, so dense views stay cheap.
@@ -1827,8 +1850,7 @@ public:
 				const auto& note = notes[*it];
 				if (note.start_tick >= end_tick)
 					break;
-				if (note.key < key_low || note.key > key_high ||
-					suppressed_base_note_ids.find(note.id) != suppressed_base_note_ids.end())
+				if (note.key < key_low || note.key > key_high || is_suppressed(note.id))
 					continue;
 				mark(track);
 				break;
@@ -1850,7 +1872,7 @@ public:
 			{
 				const auto& note = notes[i];
 				if (note.end_tick > start_tick && note.key >= key_low && note.key <= key_high &&
-					suppressed_base_note_ids.find(note.id) == suppressed_base_note_ids.end())
+					!is_suppressed(note.id))
 					mark(note.track_index);
 			}
 		}
@@ -1870,13 +1892,22 @@ public:
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		std::vector<piano_note> result;
-		for_each_note_intersecting(tick, tick + 1,
+		for_each_base_note_intersecting(tick, tick + 1,
 			[&](const piano_note& note)
 		{
 			result.push_back(note);
 		});
 		if (!edited_notes.empty())
-			std::sort(result.begin(), result.end());
+		{
+			std::vector<piano_note> edits;
+			for_each_edited_note_intersecting(tick, tick + 1,
+				[&](const piano_note& note)
+			{
+				edits.push_back(note);
+			});
+			append_sorted_edits(result, edits,
+				[](const piano_note& a, const piano_note& b) { return a < b; });
+		}
 		return result;
 	}
 
@@ -2577,6 +2608,100 @@ public:
 		tool_preview_session = false;
 	}
 
+	struct history_stats
+	{
+		std::size_t edited_notes = 0;
+		std::size_t suppressed_notes = 0;
+		std::size_t undo_steps = 0;
+		std::size_t redo_steps = 0;
+	};
+
+	history_stats get_history_stats() const
+	{
+		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
+		return {edited_notes.size(), suppressed_base_note_ids.size(), undo_stack.size(), redo_stack.size()};
+	}
+
+	struct compaction_result
+	{
+		std::size_t merged_notes = 0;
+		std::size_t discarded_undo_steps = 0;
+		std::size_t discarded_redo_steps = 0;
+	};
+
+	/**
+	 * Fold every session edit into a fresh sorted base vector, rebuild lookup
+	 * indexes and drop undo/redo history. Queries stop scanning the sparse
+	 * overlay and old command snapshots are released, which recovers the frame
+	 * time lost after editing a large part of a huge score. Note ids, selection,
+	 * tracks, controllers and the modified flag are preserved; note content is
+	 * unchanged. The old base stays alive for any in-flight playback snapshot.
+	 */
+	compaction_result compact_history()
+	{
+		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
+		// A tool preview lives outside the undo stacks; revert it first so the
+		// folded score matches the last committed edit.
+		if (tool_preview)
+			tool_preview->undo(*this);
+		tool_preview.reset();
+		if (tool_preview_session)
+		{
+			is_dirty = tool_preview_was_dirty;
+			selected_notes = tool_preview_original_selection;
+		}
+		tool_preview_session = false;
+
+		compaction_result result;
+		result.discarded_undo_steps = undo_stack.size();
+		result.discarded_redo_steps = redo_stack.size();
+		undo_stack.clear();
+		redo_stack.clear();
+
+		if (edited_notes.empty() && suppressed_base_note_ids.empty())
+			return result;
+
+		ensure_note_order();
+		const auto& base = base_notes();
+		std::vector<piano_note> edits;
+		edits.reserve(edited_notes.size());
+		for (const auto& [_, note] : edited_notes)
+			edits.push_back(note);
+		std::sort(edits.begin(), edits.end());
+		result.merged_notes = edits.size();
+
+		// Base and overlay are each sorted, so a linear merge replaces the
+		// O(N log N) sort of the whole score. Suppressed base ids are skipped.
+		auto compacted = std::make_shared<loaded_note_data>();
+		compacted->notes.reserve(std::max(logical_note_count, edits.size()));
+		const bool has_suppressed = !suppressed_base_note_ids.empty();
+		std::size_t base_index = 0, edit_index = 0;
+		while (base_index < base.size() || edit_index < edits.size())
+		{
+			if (has_suppressed)
+				while (base_index < base.size() &&
+					suppressed_base_note_ids.find(base[base_index].id) != suppressed_base_note_ids.end())
+					++base_index;
+
+			if (edit_index >= edits.size() ||
+				(base_index < base.size() && base[base_index] < edits[edit_index]))
+				compacted->notes.push_back(base[base_index++]);
+			else
+				compacted->notes.push_back(edits[edit_index++]);
+		}
+
+		notes_storage = std::move(compacted);
+		std::unordered_map<note_id_type, piano_note>().swap(edited_notes);
+		std::unordered_set<note_id_type>().swap(suppressed_base_note_ids);
+		base_indices_by_track.clear();
+		logical_note_count = notes_storage->notes.size();
+		notes_order_dirty = true;
+		rebuild_base_note_index();
+		ensure_note_order();
+		++note_generation;
+		return result;
+	}
+
 private:
 	void push_undo(std::unique_ptr<edit_operation> op)
 	{
@@ -2618,9 +2743,10 @@ private:
 
 	const piano_note* find_note_by_id(note_id_type id)
 	{
-		if (auto changed = edited_notes.find(id); changed != edited_notes.end())
-			return &changed->second;
-		if (suppressed_base_note_ids.count(id))
+		if (!edited_notes.empty())
+			if (auto changed = edited_notes.find(id); changed != edited_notes.end())
+				return &changed->second;
+		if (!suppressed_base_note_ids.empty() && suppressed_base_note_ids.count(id))
 			return nullptr;
 		return find_base_note_by_id(id);
 	}
@@ -2635,6 +2761,17 @@ private:
 		cached_max_end_tick = std::max(cached_max_end_tick, note.end_tick);
 	}
 
+	// Undoing a large edit leaves these hash containers empty but with huge
+	// bucket arrays; an empty lookup still touched that table on some STLs,
+	// slowing every base-note scan. Release the capacity once they empty.
+	void release_empty_overlays()
+	{
+		if (edited_notes.empty() && edited_notes.bucket_count() > 64)
+			std::unordered_map<note_id_type, piano_note>().swap(edited_notes);
+		if (suppressed_base_note_ids.empty() && suppressed_base_note_ids.bucket_count() > 64)
+			std::unordered_set<note_id_type>().swap(suppressed_base_note_ids);
+	}
+
 	// Store a new value for an existing logical note. If it has returned exactly
 	// to its loaded value (normally through undo), discard the overlay entry.
 	void replace_note(piano_note value)
@@ -2646,8 +2783,10 @@ private:
 			if (*base == value)
 			{
 				edited_notes.erase(id);
-				suppressed_base_note_ids.erase(id);
+				if (!suppressed_base_note_ids.empty())
+					suppressed_base_note_ids.erase(id);
 				update_cached_bounds(value);
+				release_empty_overlays();
 				return;
 			}
 			suppressed_base_note_ids.insert(id);
@@ -2675,8 +2814,9 @@ private:
 		edited_notes.erase(id);
 		if (find_base_note_by_id(id))
 			suppressed_base_note_ids.insert(id);
-		else
+		else if (!suppressed_base_note_ids.empty())
 			suppressed_base_note_ids.erase(id);
+		release_empty_overlays();
 		--logical_note_count;
 		return true;
 	}
@@ -2684,9 +2824,10 @@ private:
 	template<typename func_type>
 	void for_each_logical_note(func_type&& fn) const
 	{
+		const bool has_suppressed = !suppressed_base_note_ids.empty();
 		for (const auto& note : base_notes())
 		{
-			if (!suppressed_base_note_ids.count(note.id))
+			if (!has_suppressed || !suppressed_base_note_ids.count(note.id))
 				fn(note);
 		}
 
@@ -2775,23 +2916,24 @@ private:
 	}
 
 	/**
-	 * Visit every note intersecting [start, end). Starts in [start, end) are
+	 * Visit every base note intersecting [start, end). Starts in [start, end) are
 	 * visited in start-tick order after the notes that started before start and
 	 * still sound; block_max_end skips whole blocks of already-ended notes, so a
 	 * long pad does not widen every query. A track filter uses the per-track
 	 * index instead of scanning other tracks' notes. Requires editor_mutex.
 	 */
 	template<typename func_type>
-	void for_each_note_intersecting(tick_type start, tick_type end, func_type&& fn,
+	void for_each_base_note_intersecting(tick_type start, tick_type end, func_type&& fn,
 		std::uint16_t track_filter = all_tracks) const
 	{
 		ensure_note_order();
 		const auto& notes = base_notes();
 		const auto& block_max_end = notes_storage->block_max_end;
 		const auto block_size = loaded_note_data::block_size;
+		const bool has_suppressed = !suppressed_base_note_ids.empty();
 		const auto suppressed = [&](note_id_type id)
 		{
-			return suppressed_base_note_ids.find(id) != suppressed_base_note_ids.end();
+			return has_suppressed && suppressed_base_note_ids.find(id) != suppressed_base_note_ids.end();
 		};
 		const auto lower_bound_start = [&](tick_type value)
 		{
@@ -2843,14 +2985,48 @@ private:
 					fn(note);
 			}
 		}
+	}
 
-		// Interactive edits are sparse and deliberately kept out of the giant
-		// sorted base vector. Scanning this overlay is proportional to edits in
-		// the current session, not to notes in the source file.
+	// Interactive edits are sparse and deliberately kept out of the giant
+	// sorted base vector. Scanning this overlay is proportional to edits in
+	// the current session, not to notes in the source file.
+	template<typename func_type>
+	void for_each_edited_note_intersecting(tick_type start, tick_type end, func_type&& fn,
+		std::uint16_t track_filter = all_tracks) const
+	{
 		for (const auto& [_, note] : edited_notes)
 			if (note.start_tick < end && note.end_tick > start &&
 				(track_filter == all_tracks || note.track_index == track_filter))
 				fn(note);
+	}
+
+	template<typename func_type>
+	void for_each_note_intersecting(tick_type start, tick_type end, func_type&& fn,
+		std::uint16_t track_filter = all_tracks) const
+	{
+		for_each_base_note_intersecting(start, end, fn, track_filter);
+		if (!edited_notes.empty())
+			for_each_edited_note_intersecting(start, end, fn, track_filter);
+	}
+
+	// Base query results arrive already sorted; only the overlay subset needs a
+	// sort, so a sparse edit no longer forces a full-viewport re-sort per frame.
+	template<typename value_type, typename comparator_type>
+	static void append_sorted_edits(std::vector<value_type>& result,
+		std::vector<value_type>& edits, comparator_type compare)
+	{
+		if (edits.empty())
+			return;
+		std::sort(edits.begin(), edits.end(), compare);
+		if (result.empty())
+		{
+			result = std::move(edits);
+			return;
+		}
+		const auto base_count = result.size();
+		result.insert(result.end(), edits.begin(), edits.end());
+		std::inplace_merge(result.begin(),
+			result.begin() + static_cast<std::ptrdiff_t>(base_count), result.end(), compare);
 	}
 
 	static std::uint16_t clamp_control_value(control_lane lane, std::uint16_t value)
@@ -3760,10 +3936,10 @@ public:
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		ensure_note_order();
-		auto total = cached_max_end_tick;
-		for (const auto& [_, note] : edited_notes)
-			total = std::max(total, note.end_tick);
-		return total;
+		// replace_note() feeds edited/inserted ends into cached_max_end_tick, and
+		// ensure_note_order() recomputes the base maximum. Keeping the running
+		// bound avoids scanning a large edit overlay on every frame's scrollbar.
+		return cached_max_end_tick;
 	}
 
 	double get_total_seconds() const
