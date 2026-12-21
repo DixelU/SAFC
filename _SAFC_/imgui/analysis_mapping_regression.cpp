@@ -80,6 +80,28 @@ void write_cancellation_fixture(const std::filesystem::path& path)
 	output.write(reinterpret_cast<const char*>(end), sizeof(end));
 }
 
+void check_note_counts(const std::filesystem::path& path)
+{
+	const unsigned char bytes[] = {
+		'M','T','h','d', 0,0,0,6, 0,1, 0,2, 1,0xE0,
+		'M','T','r','k', 0,0,0,29,
+		0,0x90,60,100, 0,60,90,    // overlapping starts, running status
+		0,60,0, 1,0x80,60,64,       // both kinds of release
+		0,60,0,                     // unmatched release
+		0,0x90,61,100, 0,0x81,61,0, // wrong channel
+		0,0xFF,0x2F,0,
+		'M','T','r','k', 0,0,0,12,
+		2,0x80,61,0,                // wrong track
+		0,0x90,62,90,               // dangling start
+		0,0xFF,0x2F,0
+	};
+	std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+	single_midi_info_collector data(path.wstring(), 0);
+	data.fetch_data();
+	require(data.tracks.size() == 2 && data.note_on_count == 4 && data.complete_note_pairs == 2,
+		"Overlaps, running status or unmatched notes changed the collector totals.");
+}
+
 void check_processing_map_snapshots(const std::filesystem::path& path)
 {
 	using panel = safc::imgui_ui::mapping_panel;
@@ -148,6 +170,7 @@ int main(int argc, char** argv)
 		std::filesystem::create_directories(directory);
 		const auto path = directory / "tempo-change.mid";
 		write_fixture(path);
+		check_note_counts(directory / "note-counts.mid");
 		check_processing_map_snapshots(path);
 		analysis_panel panel;
 		panel.open_file(path.wstring());
@@ -159,6 +182,8 @@ int main(int argc, char** argv)
 		require(result->last_tick == 960, "Wrong final tick.");
 		require(std::abs(result->duration_seconds - 1.5) < 1e-9, "Wrong duration across tempo changes.");
 		require(result->peak_polyphony == 2 && result->peak_nps == 2, "Wrong polyphony/NPS peaks.");
+		require(result->source->note_on_count == 2 && result->source->complete_note_pairs == 2,
+			"Wrong Note On or complete pair count in the analysis summary.");
 		require(std::abs(result->ticks_to_seconds(720) - 1.) < 1e-9, "Tick to time did not integrate tempo changes.");
 		require(result->seconds_to_ticks(1.) == 720, "Time to tick did not integrate tempo changes.");
 		require(result->seconds_to_ticks(2.5) == 1440, "Time extrapolation beyond final tempo failed.");

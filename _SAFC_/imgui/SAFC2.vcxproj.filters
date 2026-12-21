@@ -45,6 +45,9 @@
     <ClCompile Include="editor_panel.cpp">
       <Filter>ImGui frontend</Filter>
     </ClCompile>
+    <ClCompile Include="meta_event_editor.cpp">
+      <Filter>ImGui frontend</Filter>
+    </ClCompile>
     <ClCompile Include="analysis_panel.cpp">
       <Filter>ImGui frontend</Filter>
     </ClCompile>
@@ -132,6 +135,9 @@
       <Filter>ImGui frontend</Filter>
     </ClInclude>
     <ClInclude Include="editor_panel.h">
+      <Filter>ImGui frontend</Filter>
+    </ClInclude>
+    <ClInclude Include="meta_event_editor.h">
       <Filter>ImGui frontend</Filter>
     </ClInclude>
     <ClInclude Include="folded_theme.h">

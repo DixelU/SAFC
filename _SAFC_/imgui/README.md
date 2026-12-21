@@ -46,13 +46,17 @@ that session; closing the greeting dismisses it until the next launch.
   play/pause while the player is focused. Opening another file while a session
   runs stops that session and opens the new file.
 - **MIDI editor:** load/save/export MIDI, select tracks and draw channels, rename
-  tracks, draw/erase/move/resize/stretch notes, edit velocity and controllers,
-  copy/paste/duplicate, quantize, and undo/redo. Chopper, Flip, Claw, and LFO retain
+  tracks, edit meta events, draw/erase/move/resize/stretch notes, edit velocity
+  and controllers, copy/paste/duplicate, quantize, and undo/redo. Chopper, Flip, Claw, and LFO retain
   Preview/Accept/Cancel transactions. Editor playback streams a snapshot of
   unsaved edits into the shared player; its independent reader factory also
   supports MP4 export without an intermediate MIDI save.
-- **Analysis:** inspect tempo, polyphony, and notes per second; zoom and pan in
-  ticks or seconds, query exact values, and convert between tick and time.
+- **Analysis** shows total **Note Ons** and **Complete note pairs** above the graphs.
+  Every positive-velocity Note On counts as a start. A Note Off or zero-velocity
+  Note On completes one open note on the same track, channel and key. Unmatched
+  starts count only toward Note Ons. Inspect tempo, polyphony, and notes per
+  second, zoom and pan in ticks or seconds, query exact values, and convert
+  between tick and time.
   Collected timing can be applied to the corresponding project MIDI. Export
   combined CSV/ATRAW data, tempo CSV, or notes-per-second CSV. Dense graph display
   uses bounded envelopes while exact queries and exports retain source data.
@@ -74,6 +78,18 @@ that session; closing the greeting dismisses it until the next launch.
 ![The native ImGui MIDI editor](editor.png)
 
 ### Editor input
+
+Open **Meta events...** to see the active track's events in tick order. Choose a
+track in the dialog to inspect it without changing the piano roll selection.
+Select a row, edit the tick, type or value, then click **Apply changes**. Use
+**New event** and **Add event** to insert one at an exact tick. The default tick
+is the start of the current view. **Delete** removes only the selected event.
+Each change uses the MIDI editor's undo history.
+
+Enter text for names, lyrics, markers and cues, BPM for tempo, or the musical
+values for time and key signatures. **Other (hex)** accepts a hexadecimal type
+and the payload bytes. SAFC writes the event header, length and end-of-track
+event automatically. Use **Save as...** or **Export MIDI...** to write the edits.
 
 The default tool draws on empty space and moves existing notes. Drag a note's
 right edge to resize; hold Ctrl on that edge to stretch the selection. Shift-drag

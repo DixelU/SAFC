@@ -612,6 +612,11 @@ struct analysis_panel::impl
 	{
 		ImGui::Text("Tracks: %zu | PPQN: %u | Duration: %.3f s | Last tick: %lld", data.source->tracks.size(),
 			unsigned(data.source->ppq), data.duration_seconds, static_cast<long long>(data.last_tick));
+		ImGui::Text("Note Ons: %llu | Complete note pairs: %llu",
+			static_cast<unsigned long long>(data.source->note_on_count),
+			static_cast<unsigned long long>(data.source->complete_note_pairs));
+		ImGui::SetItemTooltip("Each positive-velocity Note On counts as a start. A Note Off or zero-velocity Note On "
+			"completes one pair if the track, channel and key match.");
 		ImGui::Text("Peak polyphony: %lld | Peak notes/sec: %lld | Tempo points: %zu",
 			static_cast<long long>(data.peak_polyphony), static_cast<long long>(data.peak_nps),
 			data.source->tempo_map.size());

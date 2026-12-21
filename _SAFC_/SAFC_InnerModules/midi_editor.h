@@ -19,6 +19,7 @@
 #include <cstring>
 #include <set>
 #include <queue>
+#include <span>
 
 #include <memory_mapped_file_reader.h>
 #include <immintrin.h>
@@ -253,6 +254,16 @@ struct midi_editor
 		tick_type tick = 0;
 		std::uint8_t channel = 0;
 		std::uint16_t value = 0; // pitch bend: 0..16383, CC lanes: 0..127
+	};
+
+	struct meta_event
+	{
+		tick_type tick = 0;
+		base_type type = 0x01;
+		std::vector<base_type> data; // Payload only, without FF, type or length.
+
+		bool operator==(const meta_event&) const = default;
+		const char* validation_error() const;
 	};
 
 	// ========================================================================
@@ -1149,6 +1160,27 @@ private:
 	};
 	std::map<std::uint16_t, std::vector<raw_event>> raw_track_events;
 
+	struct meta_change_op : edit_operation
+	{
+		// Keep only the affected event. A raw position preserves the order of
+		// simultaneous events, including controllers and SysEx.
+		struct entry
+		{
+			raw_event event;
+			std::size_t index;
+			std::optional<std::size_t> ordinal;
+
+			std::size_t locate(const std::vector<raw_event>& events, bool inserting);
+		};
+		std::uint16_t track;
+		std::optional<entry> before, after;
+
+		void apply(midi_editor& editor, std::optional<entry>& remove, std::optional<entry>& insert);
+		void execute(midi_editor& editor) override { apply(editor, before, after); }
+		void undo(midi_editor& editor) override { apply(editor, after, before); }
+		std::string description() const override { return "Edit Meta Event"; }
+	};
+
 	struct tempo_change_op : edit_operation
 	{
 		tick_type tick;
@@ -1476,7 +1508,7 @@ public:
 		if (on_load_progress)
 			on_load_progress(size, size);
 
-		std::sort(tempo_events.begin(), tempo_events.end());
+		sort_tempo_events();
 		std::sort(base_notes().begin(), base_notes().end());
 		notes_order_dirty = true; // recompute scan bounds for the new file
 		rebuild_base_note_index();
@@ -1693,7 +1725,7 @@ public:
 					if (cur + length <= track_end)
 					{
 						// Tempo map for time computations
-						if (command == 0xFF && data1 == 0x51 && length == 3)
+						if (command == 0xFF && data1 == 0x51 && length == 3 && (cur[0] || cur[1] || cur[2]))
 							tempo_events.emplace_back(current_tick,
 								(std::uint32_t(cur[0]) << 16) | (std::uint32_t(cur[1]) << 8) | cur[2]);
 
@@ -3075,12 +3107,20 @@ private:
 				{
 					const auto us = (std::uint32_t(event.bytes[3]) << 16) |
 						(std::uint32_t(event.bytes[4]) << 8) | event.bytes[5];
-					tempo_events.push_back({event.tick, us});
+					if (us)
+						tempo_events.push_back({event.tick, us});
 				}
 			}
 		}
 
-		std::stable_sort(tempo_events.begin(), tempo_events.end());
+		sort_tempo_events();
+	}
+
+	void sort_tempo_events()
+	{
+		// At equal ticks the last tempo in file order takes effect.
+		std::stable_sort(tempo_events.begin(), tempo_events.end(),
+			[](const auto& a, const auto& b) { return a.first < b.first; });
 	}
 
 	static std::uint8_t control_cc_number(control_lane lane)
@@ -3106,17 +3146,17 @@ private:
 		};
 	}
 
-	static std::vector<base_type> make_track_name_event_bytes(const std::string& name)
+	static bool is_meta_event(const raw_event& event)
 	{
-		std::vector<base_type> bytes{0xFF, 0x03};
-		single_midi_processor_2::push_vlv(std::uint32_t(name.size()), bytes);
-		bytes.insert(bytes.end(), name.begin(), name.end());
-		return bytes;
+		return event.bytes.size() >= 3 && event.bytes[0] == 0xFF;
 	}
 
-	static bool is_track_name_event(const raw_event& ev)
+	static std::span<const base_type> meta_payload(const raw_event& event)
 	{
-		return ev.bytes.size() >= 3 && ev.bytes[0] == 0xFF && ev.bytes[1] == 0x03;
+		// The loader and editor both normalize the variable-length field.
+		std::size_t offset = 2;
+		while (offset < event.bytes.size() && (event.bytes[offset++] & 0x80)) {}
+		return std::span(event.bytes).subspan(offset);
 	}
 
 	static bool decode_control_event(
@@ -3385,32 +3425,13 @@ public:
 		return label;
 	}
 
-	void set_track_name(std::uint16_t track, const std::string& name)
-	{
-		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
-		auto& info = tracks[track];
-		info.name = name;
+	void set_track_name(std::uint16_t track, const std::string& name);
 
-		auto& events = raw_track_events[track];
-		const auto bytes = make_track_name_event_bytes(name);
-		bool replaced = false;
-		for (auto& ev : events)
-		{
-			if (is_track_name_event(ev))
-			{
-				ev.tick = 0;
-				ev.bytes = bytes;
-				replaced = true;
-				break;
-			}
-		}
-
-		if (!replaced)
-			events.push_back({0, bytes});
-
-		sort_raw_track(track);
-		mark_dirty_keep_order();
-	}
+	// Row numbers refer to the current track's meta events in file order.
+	// Omit the row to add, or the replacement to delete.
+	std::vector<meta_event> get_meta_events(std::uint16_t track) const;
+	bool edit_meta_event(std::uint16_t track, std::optional<std::size_t> row,
+		const std::optional<meta_event>& replacement);
 
 	std::vector<channel_control_point> get_channel_control_points(
 		std::uint16_t track, std::uint8_t channel, control_lane lane,
@@ -3743,8 +3764,7 @@ public:
 
 	/**
 	 * Save edited MIDI back to file
-	 * Rebuilds the file from the editor's note list and the captured tempo map.
-	 * Non-note events other than tempo are not preserved.
+	 * Merge the edited notes with the track's meta, SysEx and channel events.
 	 */
 	bool save_file(const std::wstring& filepath)
 	{
@@ -3811,15 +3831,20 @@ private:
 			notes_by_track[note.track_index].push_back(note);
 		});
 
-		// A track is written if it has notes or captured non-note events
+		// Keep empty tracks too so that deleting the last meta event on one
+		// track cannot renumber all subsequent tracks on reload.
 		std::vector<std::uint16_t> track_ids;
 
-		for (const auto& [id, _] : notes_by_track)
+		for (const auto& [id, _] : tracks)
 			track_ids.push_back(id);
+
+		for (const auto& [id, _] : notes_by_track)
+			if (!tracks.count(id))
+				track_ids.push_back(id);
 
 		for (const auto& [id, _] : raw_track_events)
 		{
-			if (!notes_by_track.count(id))
+			if (!tracks.count(id) && !notes_by_track.count(id))
 				track_ids.push_back(id);
 		}
 

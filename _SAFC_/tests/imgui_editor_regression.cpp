@@ -31,6 +31,78 @@ struct context_guard
     ImGuiContext* context = ImGui::CreateContext();
     ~context_guard() { ImGui::DestroyContext(context); }
 };
+
+void check_meta_events(const std::filesystem::path& directory)
+{
+    using event = midi_editor::meta_event;
+    midi_editor model;
+    require(model.load_file((directory / L"editor-input.mid").wstring()), "Missing meta event fixture.");
+    const auto original = model.get_meta_events(0);
+    require(original.size() == 2 && original[0].type == 3 && original[1].type == 0x51,
+        "Meta list must exclude channel events and end of track.");
+    require(!model.edit_meta_event(0, 0, original[0]) &&
+            !model.edit_meta_event(0, 0, event{0, 0x2F, {}}) &&
+            !model.edit_meta_event(0, 1, event{0, 0x51, {0, 0, 0}}) &&
+            !model.edit_meta_event(0, 1, event{0, 0x58, {4, 2}}) &&
+            !model.edit_meta_event(0, 1, event{0, 0x59, {8, 1}}) &&
+            !model.edit_meta_event(0, 99, std::nullopt) && !model.can_undo() && !model.is_modified(),
+        "Invalid or unchanged meta edit modified the score.");
+
+    require(model.edit_meta_event(0, 1, event{240, 0x51, {0x0F, 0x42, 0x40}}) &&
+            std::abs(model.get_seconds_at_tick(480) - .75) < 1e-8, "Moving a tempo failed to update timing.");
+    model.undo();
+    require(model.get_meta_events(0) == original && model.get_seconds_at_tick(480) == .5,
+        "Undo failed to restore the original tempo map.");
+    model.redo();
+    require(model.edit_meta_event(0, 1, std::nullopt) && model.get_tempo_points(0, 481).empty(),
+        "Deleting tempo left a stale point in the lane.");
+    model.undo();
+    require(model.edit_meta_event(0, std::nullopt, event{240, 0x51, {7, 0xA1, 0x20}}) &&
+            model.get_seconds_at_tick(480) == .5, "Same-tick tempos must follow file order.");
+    model.undo();
+
+    const event name{0, 3, std::vector<std::uint8_t>(300, 'A')};
+    require(model.edit_meta_event(0, 0, name) && model.get_tracks().at(0).name.size() == 300,
+        "A multi-byte length was included in the track name.");
+    model.set_track_name(0, "Sidebar");
+    model.undo();
+    require(model.get_meta_events(0).front() == name, "Track rename did not participate in meta history.");
+    require(model.edit_meta_event(0, 0, std::nullopt) && model.get_tracks().at(0).name.empty(),
+        "Deleting a name left the track label stale.");
+    model.undo();
+
+    // Undoing a controller restores it at the end of its tick. The raw
+    // position of the second marker changes, but its identity must survive.
+    const event repeated{960, 6, {'X'}}, between{960, 6, {'Y'}};
+    for (const auto& value : {repeated, between, repeated})
+        model.edit_meta_event(256, std::nullopt, value);
+    model.set_channel_control_point(256, 1, midi_editor::control_lane::pan, 960, 12);
+    model.undo();
+    model.undo();
+    require(model.get_meta_events(256) == std::vector<event>{repeated, between},
+        "Undo after a controller edit removed the wrong identical marker.");
+    model.undo();
+    model.undo();
+
+    const event marker{480, 6, {'A'}}, lyric{120, 5, {'B'}}, binary{480, 0x7E, {0, 0xFF, 0x80}};
+    require(model.edit_meta_event(256, std::nullopt, marker) && model.edit_meta_event(256, std::nullopt, marker) &&
+            model.edit_meta_event(256, std::nullopt, binary) && model.edit_meta_event(256, 1, lyric),
+        "Could not add or move metadata on track 256.");
+    require(model.get_meta_events(256) == std::vector<event>{lyric, marker, binary},
+        "Moving a duplicate changed the wrong event or broke tick order.");
+    model.undo();
+    require(model.get_meta_events(256) == std::vector<event>{marker, marker, binary},
+        "Meta undo lost the order of events at the same tick.");
+    model.redo();
+    const auto output = directory / L"editor-meta.mid";
+    require(model.export_current(output.wstring()) && model.is_modified(), "Meta export cleared dirty state.");
+    midi_editor saved;
+    require(saved.load_file(output.wstring()) && saved.get_track_count() == 257 &&
+            saved.get_meta_events(0) == model.get_meta_events(0) &&
+            saved.get_meta_events(256) == model.get_meta_events(256) && saved.get_note_count() == 3 &&
+            saved.get_channel_control_points(256, 1, midi_editor::control_lane::pan, 0, 2000).size() == 1,
+        "Meta export changed payloads, track positions, notes or controllers.");
+}
 }
 
 // This is a native ImGui input regression. It uses the production transport
@@ -53,6 +125,7 @@ int main()
         const bool smoke_passed = editor.run_smoke(directory.wstring(), report);
         require(smoke_passed, report.c_str());
         std::cout << report << '\n';
+        check_meta_events(directory);
 
         require(playback.open((directory / L"editor-input.mid").wstring(), true, true), "Silent output did not start.");
         const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -488,9 +561,73 @@ int main()
         for (const char* label : {"BPM min", "BPM max", "20-400 BPM", "At tick", "BPM", "Insert tempo"})
             probe(editor_content->GetID(label), label);
 
+        // Drive the modal through actual ImGui input and reload the result.
+        auto activate = [&](ImGuiID id) { ImGui::ActivateItemByID(id); frame(); frame(); };
+        activate(editor_content->GetID("Meta events..."));
+        auto* meta = ImGui::FindWindowByName("Meta events");
+        require(meta && meta->WasActive, "Meta events dialog did not open.");
+        for (const char* label : {"New event", "Delete", "Tick", "Type", "Apply changes", "Close"})
+            probe(meta->GetID(label), label);
+        activate(meta->GetID("New event"));
+        activate(meta->GetID("##payload"));
+        io.AddInputCharactersUTF8("Intro##A");
+        frame(); frame();
+        activate(meta->GetID("Add event"));
+        activate(meta->GetID("Delete"));
+        activate(meta->GetID("Undo"));
+        auto choose_type = [&](const char* name)
+        {
+            activate(meta->GetID("Type"));
+            auto& stack = ImGui::GetCurrentContext()->OpenPopupStack;
+            require(stack.Size == 2 && stack.back().Window, "Meta type list did not open.");
+            activate(stack.back().Window->GetID(name));
+            require(stack.Size == 1 && meta->Active, "Choosing a type closed the wrong popup.");
+        };
+        auto enter = [&](const char* label, const char* value)
+        {
+            activate(meta->GetID(label));
+            key(ImGuiKey_A, true);
+            io.AddInputCharactersUTF8(value);
+            frame(); frame();
+        };
+        activate(meta->GetID("New event"));
+        choose_type("Time signature");
+        enter("Tick", "123");
+        enter("Numerator", "7");
+        enter("Denominator", "3");
+        activate(meta->GetID("Add event"));
+        probe(meta->GetID("Add event"), "invalid meter must keep the draft");
+        enter("Denominator", "8");
+        activate(meta->GetID("Add event"));
+        enter("Tick", "240");
+        activate(meta->GetID("Apply changes"));
+        activate(meta->GetID("New event"));
+        choose_type("Key signature");
+        activate(meta->GetID("Add event"));
+        activate(meta->GetID("New event"));
+        choose_type("Other (hex)");
+        enter("Hex type", "7E");
+        enter("##payload", "00 80 FF");
+        activate(meta->GetID("Add event"));
+        activate(meta->GetID("Close"));
+        require(!meta->Active, "Meta events dialog did not close.");
+        saved = save();
+        const auto events = saved->get_meta_events(0);
+        require(std::count_if(events.begin(), events.end(), [](const auto& e)
+            { return e.type == 6 && std::string(e.data.begin(), e.data.end()) == "Intro##A"; }) == 1,
+            "Adding and restoring a marker did not survive Ctrl+S.");
+        using event = midi_editor::meta_event;
+        require(std::count(events.begin(), events.end(), event{240, 0x58, {7, 3, 24, 8}}) == 1,
+            "Native 7/8 time signature or tick edit was not saved.");
+        require(std::count(events.begin(), events.end(), event{0, 0x59, {0, 0}}) == 1,
+            "Native key signature was not saved.");
+        require(std::count(events.begin(), events.end(), event{0, 0x7E, {0, 0x80, 0xFF}}) == 1,
+            "Native hex type or binary payload was not saved.");
+        saved.reset();
+
         editor.shutdown();
         playback.shutdown();
-        std::cout << "Native ImGui swept erase, ghost double right-click, split, draw, move, keyboard undo/redo/delete, Esc and right-click deselect, atomic Save, stable track IDs, four tool ID audits and silent transport passed.\n";
+        std::cout << "Native ImGui swept erase, ghost double right-click, split, draw, move, keyboard undo/redo/delete, Esc and right-click deselect, atomic Save, meta events, stable track IDs, four tool ID audits and silent transport passed.\n";
         return 0;
     }
     catch (const std::exception& error)

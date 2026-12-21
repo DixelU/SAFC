@@ -139,6 +139,7 @@
     <ClCompile Include="playback_session.cpp" />
     <ClCompile Include="video_export_panel.cpp" />
     <ClCompile Include="editor_panel.cpp" />
+    <ClCompile Include="meta_event_editor.cpp" />
     <ClCompile Include="analysis_panel.cpp" />
     <ClCompile Include="mapping_panel.cpp" />
     <ClCompile Include="preferences.cpp" />
@@ -231,6 +232,7 @@
     <ClInclude Include="analysis_panel.h" />
     <ClInclude Include="cli.h" />
     <ClInclude Include="editor_panel.h" />
+    <ClInclude Include="meta_event_editor.h" />
     <ClInclude Include="folded_theme.h" />
     <ClInclude Include="birthday_notification.h" />
     <ClInclude Include="mapping_panel.h" />
@@ -296,7 +298,7 @@
     <Error Condition="!Exists('$(SAFCRepositoryRoot)utility\include\buffered_block_list.h')" Text="SAFC2 is missing the utility submodule. Run git submodule update --init --recursive." />
     <Error Condition="'$(SAFCEnableSYNCore)' == 'true' and (!Exists('$(SAFCRepositoryRoot)SYNCore\SAFSYN\windows_synth.cpp') or !Exists('$(SAFCRepositoryRoot)SYNCore\third_party\utility\include\long_uint.h'))" Text="SAFC2 is missing SYNCore or its utility submodule. Run git submodule update --init --recursive, or build without embedded audio using /p:SAFCEnableSYNCore=false." />
     <ItemGroup>
-      <_SAFC2RequiredHeader Include="imgui.h;imgui_impl_glfw.h;imgui_impl_opengl3.h;GLFW\glfw3.h;archive.h;zstd.h;boost\container\deque.hpp" />
+      <_SAFC2RequiredHeader Include="imgui.h;imgui_stdlib.h;imgui_impl_glfw.h;imgui_impl_opengl3.h;GLFW\glfw3.h;archive.h;zstd.h;boost\container\deque.hpp" />
       <_SAFC2RequiredLibrary Include="$(SAFC2VcpkgLibraries)" />
     </ItemGroup>
     <Error Condition="!Exists('$(_ZVcpkgCurrentInstalledDir)include\%(_SAFC2RequiredHeader.Identity)')" Text="Missing vcpkg header %(_SAFC2RequiredHeader.Identity) for $(VcpkgTriplet). Install imgui[glfw-binding,opengl3-binding], glfw3, libarchive, zstd and boost-container for this static triplet." />

@@ -16,6 +16,7 @@ add_library(safc_imgui_core STATIC
 	playback_session.cpp
 	video_export_panel.cpp
 	editor_panel.cpp
+	meta_event_editor.cpp
 	analysis_panel.cpp
 	mapping_panel.cpp
 	preferences.cpp

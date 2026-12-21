@@ -2,12 +2,14 @@
 #include <Windows.h>
 
 #include "editor_panel.h"
+#include "meta_event_editor.h"
 #include "folded_theme.h"
 #include "widgets.h"
 #include "playback_session.h"
 #include "../SAFC_InnerModules/midi_editor.h"
 
 #include <imgui_internal.h>
+#include <imgui_stdlib.h>
 
 #include <algorithm>
 #include <array>
@@ -243,7 +245,8 @@ struct editor_panel::impl
 	double tempo_point = 120.;
 	tick tempo_tick = 0;
 	float scale_percent = 100.f;
-	std::array<char, 256> track_name{};
+	meta_event_editor meta_editor;
+	std::string track_name, original_track_name;
 	int named_track = -1;
 	int audition_key = -1, audition_channel = 0;
 
@@ -407,6 +410,7 @@ struct editor_panel::impl
 		if (loaded_document)
 		{
 			document = std::move(loaded_document);
+			meta_editor = {};
 			named_track = -1;
 			draw_channel = -1;
 			draw_length = 0;
@@ -1092,8 +1096,8 @@ struct editor_panel::impl
 		// Esc that has just closed a combo or popup must not also drop the selection.
 		const bool popup_closed = popup_was_open;
 		popup_was_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
-		if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || io.WantTextInput ||
-			ImGui::IsAnyItemActive() || blocking())
+		if (ImGui::IsPopupOpen("Meta events") || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+			io.WantTextInput || ImGui::IsAnyItemActive() || blocking())
 			return;
 
 		if (ImGui::IsKeyPressed(ImGuiKey_Escape))
@@ -1217,6 +1221,16 @@ struct editor_panel::impl
 		ImGui::SameLine();
 		if (ImGui::Button("From view"))
 			play(true);
+
+		ImGui::SameLine();
+		ImGui::BeginDisabled(!loaded || busy || !document->get_track_count());
+		if (ImGui::Button("Meta events..."))
+		{
+			finish_gesture(false);
+			meta_editor.open(*document);
+		}
+		help_tip("List, add, edit or delete MIDI meta events by track and tick.");
+		ImGui::EndDisabled();
 
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
@@ -1386,26 +1400,19 @@ struct editor_panel::impl
 
 		ImGui::EndChild();
 
-		if (named_track != document->get_active_track())
+		const auto current = document->get_active_track();
+		const auto found = document->get_tracks().find(current);
+		if (named_track != current || (found != document->get_tracks().end() && original_track_name != found->second.name))
 		{
-			named_track = document->get_active_track();
-			track_name.fill(0);
-			const auto found = document->get_tracks().find(std::uint8_t(named_track));
-			if (found != document->get_tracks().end())
-				std::copy_n(found->second.name.data(), std::min(found->second.name.size(), track_name.size() - 1),
-					track_name.data());
+			named_track = current;
+			original_track_name = found == document->get_tracks().end() ? std::string{} : found->second.name;
+			track_name = original_track_name;
 		}
 
 		ImGui::SetNextItemWidth(-1);
-		const bool entered = ImGui::InputText(
-			"##Track name", track_name.data(), track_name.size(), ImGuiInputTextFlags_EnterReturnsTrue);
-		if (entered || ImGui::IsItemDeactivatedAfterEdit())
-		{
-			// Leaving the field also renames; Escape restores the old text, which is skipped here.
-			const auto found = document->get_tracks().find(std::uint16_t(named_track));
-			if (found == document->get_tracks().end() || found->second.name != track_name.data())
-				document->set_track_name(document->get_active_track(), track_name.data());
-		}
+		const bool entered = ImGui::InputText("##Track name", &track_name, ImGuiInputTextFlags_EnterReturnsTrue);
+		if ((entered || ImGui::IsItemDeactivatedAfterEdit()) && original_track_name != track_name)
+			document->set_track_name(current, track_name);
 
 		help_tip("Track name; press Enter or leave the field to save the name into the MIDI.");
 
@@ -2951,7 +2958,10 @@ struct editor_panel::impl
 					ImGui::TextWrapped("%s", transport.error.c_str());
 
 				if (loaded)
+				{
 					draw_document();
+					meta_editor.draw(*document);
+				}
 				else
 				{
 					ImGui::TextWrapped(
