@@ -3,6 +3,202 @@
 
 #include "midi_editor.h"
 
+const char* midi_editor::meta_event::validation_error() const
+{
+	if (type > 0x7F)
+		return "Meta event types range from 00 to 7F.";
+	if (data.size() > 0x0FFFFFFF)
+		return "The payload exceeds the MIDI length limit.";
+	switch (type)
+	{
+	case 0x00:
+		if (data.size() != 2)
+			return "Sequence number needs two bytes.";
+		break;
+	case 0x20:
+		if (data.size() != 1 || data[0] > 15)
+			return "Channel prefix needs one byte from 00 to 0F.";
+		break;
+	case 0x21:
+		if (data.size() != 1)
+			return "MIDI port needs one byte.";
+		break;
+	case 0x2F:
+		return "End of track is written automatically.";
+	case 0x51:
+		if (data.size() != 3 || !(data[0] || data[1] || data[2]))
+			return "Tempo needs three bytes with a nonzero value.";
+		break;
+	case 0x54:
+		if (data.size() != 5)
+			return "SMPTE offset needs five bytes.";
+		break;
+	case 0x58:
+		if (data.size() != 4 || !data[0])
+			return "Time signature needs four bytes and a positive numerator.";
+		break;
+	case 0x59:
+		if (data.size() != 2 || std::abs(int(std::int8_t(data[0]))) > 7 || data[1] > 1)
+			return "Key signature needs -7 to +7 accidentals and mode 00 or 01.";
+		break;
+	}
+	return nullptr;
+}
+
+std::vector<midi_editor::meta_event> midi_editor::get_meta_events(std::uint16_t track) const
+{
+	std::lock_guard lock(editor_mutex);
+	std::vector<meta_event> result;
+	const auto found = raw_track_events.find(track);
+	if (found == raw_track_events.end())
+		return result;
+	for (const auto& event : found->second)
+	{
+		if (!is_meta_event(event))
+			continue;
+		const auto data = meta_payload(event);
+		result.push_back({event.tick, event.bytes[1], {data.begin(), data.end()}});
+	}
+	return result;
+}
+
+bool midi_editor::edit_meta_event(
+    std::uint16_t track, std::optional<std::size_t> row, const std::optional<meta_event>& replacement)
+{
+	std::lock_guard lock(editor_mutex);
+	if (!tracks.contains(track) || (!row && !replacement) || (replacement && replacement->validation_error()))
+		return false;
+
+	auto op = std::make_unique<meta_change_op>();
+	op->track = track;
+	const auto& events = raw_track_events[track];
+	if (row)
+	{
+		std::size_t number = 0;
+		for (std::size_t i = 0; i < events.size(); ++i)
+			if (is_meta_event(events[i]) && number++ == *row)
+			{
+				op->before = {events[i], i};
+				break;
+			}
+		if (!op->before)
+			return false;
+	}
+	if (replacement)
+	{
+		const auto& [tick, type, data] = *replacement;
+		raw_event event{tick, {0xFF, type}};
+		single_midi_processor_2::push_vlv(std::uint32_t(data.size()), event.bytes);
+		event.bytes.insert(event.bytes.end(), data.begin(), data.end());
+		std::size_t index = events.size();
+		if (op->before && op->before->event.tick == tick)
+		{
+			if (op->before->event.bytes == event.bytes)
+				return false;
+			index = op->before->index;
+		}
+		op->after = {std::move(event), index};
+	}
+	op->execute(*this);
+	push_undo(std::move(op));
+	return true;
+}
+
+std::size_t midi_editor::meta_change_op::entry::locate(const std::vector<raw_event>& events, bool inserting)
+{
+	const auto first = std::lower_bound(
+	    events.begin(), events.end(), event.tick, [](const raw_event& e, tick_type t) { return e.tick < t; });
+	const auto last =
+	    std::upper_bound(first, events.end(), event.tick, [](tick_type t, const raw_event& e) { return t < e.tick; });
+
+	// Undo in the controller or tempo lane can move its events to the end
+	// of the tick. The order within each group of meta events stays stable,
+	// even when two markers have identical bytes.
+	const auto same_group = [&](const raw_event& e)
+	{
+		return is_meta_event(e) && is_tempo_event(e) == is_tempo_event(event);
+	};
+	if (!ordinal)
+	{
+		index = std::clamp<std::size_t>(index, first - events.begin(), last - events.begin());
+		ordinal = std::count_if(first, events.begin() + index, same_group);
+		return index;
+	}
+	auto left = first;
+	for (auto n = *ordinal; left != last && n; ++left)
+		if (same_group(*left))
+			--n;
+	const auto right = std::find_if(left, last, same_group);
+	if (!inserting)
+		return right - events.begin();
+	// Reinsert between the original neighbours, as close to the original
+	// raw position as possible.
+	return std::clamp<std::size_t>(index, left - events.begin(), right - events.begin());
+}
+
+void midi_editor::meta_change_op::apply(midi_editor& editor, std::optional<entry>& remove, std::optional<entry>& insert)
+{
+	auto& events = editor.raw_track_events[track];
+	if (remove)
+	{
+		const auto index = remove->locate(events, false);
+		if (index == events.size() || events[index].tick != remove->event.tick ||
+		    events[index].bytes != remove->event.bytes)
+			return;
+		if (insert && insert->event.tick == remove->event.tick)
+			insert->index = index;
+		events.erase(events.begin() + index);
+	}
+	if (insert)
+		events.insert(events.begin() + insert->locate(events, true), insert->event);
+	const auto touched = [&](base_type type)
+	{
+		return (remove && remove->event.bytes[1] == type) || (insert && insert->event.bytes[1] == type);
+	};
+	if (touched(0x51))
+		editor.rebuild_tempo_events();
+	if (touched(0x03))
+	{
+		auto& name = editor.tracks.at(track).name;
+		name.clear();
+		for (const auto& event : events)
+		{
+			if (!is_meta_event(event) || event.bytes[1] != 0x03)
+				continue;
+			const auto data = meta_payload(event);
+			if (!data.empty())
+			{
+				name.assign(data.begin(), data.end());
+				break;
+			}
+		}
+	}
+	editor.mark_dirty_keep_order();
+}
+
+void midi_editor::set_track_name(std::uint16_t track, const std::string& name)
+{
+	std::lock_guard lock(editor_mutex);
+	if (!tracks.contains(track))
+		return;
+	std::size_t row = 0;
+	tick_type tick = 0;
+	std::optional<std::size_t> target;
+	for (const auto& event : raw_track_events[track])
+	{
+		if (!is_meta_event(event))
+			continue;
+		if (event.bytes[1] == 0x03)
+		{
+			target = row;
+			tick = event.tick;
+			break;
+		}
+		++row;
+	}
+	edit_meta_event(track, target, meta_event{tick, 0x03, {name.begin(), name.end()}});
+}
+
 std::vector<midi_editor::piano_note> midi_editor::get_tool_target_notes() const
 {
 	std::lock_guard<std::recursive_mutex> lock(editor_mutex);

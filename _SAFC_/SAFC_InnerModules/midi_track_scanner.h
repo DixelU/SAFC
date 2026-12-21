@@ -20,16 +20,16 @@
  * The player's open() used to walk every byte of every track on one thread to
  * collect the tempo map and the track bounds. This scanner locates the track
  * chunks from their declared MTrk lengths and walks them concurrently. A chunk
- * whose walk does not end exactly at its declared end with an end-of-track meta
- * is reported as not clean: the caller's serial walk then resumes from that
- * chunk's header, so damaged files keep the exact legacy behaviour (size
+ * must end with an end-of-track meta, allowing one redundant zero-delta end
+ * marker. Otherwise the caller's serial walk resumes from that chunk's
+ * header, so damaged files keep the exact legacy behaviour (size
  * mismatch warnings, resynchronisation on the next MTrk, error alerts).
  *
  * While walking, each track can also record seek checkpoints: the byte position
  * of a delta time, the tick there, the running status, the notes still held and
  * the last value of every program, pitch bend, channel pressure and controller
- * seen so far. A seek starts the fast-forward from the latest checkpoint at or
- * before the target instead of from tick zero.
+ * seen so far. A seek starts the fast-forward from the latest checkpoint
+ * strictly before the target instead of from tick zero.
  */
 namespace safc
 {
@@ -59,11 +59,22 @@ struct midi_scan_checkpoint
 	std::vector<state_entry> state;				// in arrival order
 };
 
+// A checkpoint may split a chord. Its tick is the last event already read,
+// so never skip any part of the first audible timestamp, even after rounding.
+template<typename TickToUs>
+inline const midi_scan_checkpoint* checkpoint_before(const std::vector<midi_scan_checkpoint>& checkpoints,
+	std::uint64_t target_us, TickToUs to_us)
+{
+	const auto next = std::lower_bound(checkpoints.begin(), checkpoints.end(), target_us,
+		[&](const midi_scan_checkpoint& checkpoint, std::uint64_t us) { return to_us(checkpoint.tick) < us; });
+	return next == checkpoints.begin() ? nullptr : &*(next - 1);
+}
+
 struct midi_scanned_track
 {
 	const std::uint8_t* header = nullptr;		// the 'M' of this chunk's MTrk
 	const std::uint8_t* begin = nullptr;		// first delta time
-	const std::uint8_t* end = nullptr;			// declared end of the chunk data
+	const std::uint8_t* end = nullptr;			// just past the first end-of-track meta
 	std::uint64_t length_ticks = 0;
 	std::uint64_t event_count = 0;		// channel events (meta and sysex excluded)
 	std::uint64_t note_on_count = 0;
@@ -91,7 +102,7 @@ struct midi_scan_options
 struct midi_scan_result
 {
 	// Clean, contiguous tracks in file order. Every track here was verified to
-	// end at its declared end with an end-of-track meta.
+	// account for its entire declared length.
 	std::vector<midi_scanned_track> tracks;
 	// Where the serial walk has to continue: the header of the first chunk that
 	// was not clean, or nullptr when the whole file was consumed.
@@ -196,15 +207,14 @@ inline std::uint32_t pack_message(std::uint8_t status, std::uint8_t d1, std::uin
 	return std::uint32_t(status) | (std::uint32_t(d1) << 8) | (std::uint32_t(d2) << 16);
 }
 
-// Walks one chunk. Mirrors the serial walk's grammar; any deviation from a
-// well-formed chunk that ends exactly at its declared end leaves clean false.
+// Walks one chunk using the serial walk's grammar and validates the suffix.
 inline void walk_track(midi_scanned_track& track, const midi_scan_options& options,
 	std::uint64_t checkpoint_bytes, std::atomic<bool>& stop)
 {
 	const std::uint8_t* cur = track.begin;
 	const std::uint8_t* const end = track.end;
 	const std::uint8_t* last_progress = cur;
-	const std::uint8_t* next_checkpoint = checkpoint_bytes ? cur + checkpoint_bytes : nullptr;
+	const std::uint8_t* last_checkpoint = cur;
 
 	std::uint64_t tick = 0;
 	std::uint8_t rsb = 0;
@@ -239,7 +249,7 @@ inline void walk_track(midi_scanned_track& track, const midi_scan_options& optio
 				report_progress(cur);
 		}
 
-		if (next_checkpoint && cur >= next_checkpoint)
+		if (record_state && static_cast<std::uint64_t>(cur - last_checkpoint) >= checkpoint_bytes)
 		{
 			midi_scan_checkpoint checkpoint;
 			checkpoint.tick = tick;
@@ -247,7 +257,7 @@ inline void walk_track(midi_scanned_track& track, const midi_scan_options& optio
 			checkpoint.running_status = rsb;
 			tracker.snapshot(checkpoint);
 			track.checkpoints.push_back(std::move(checkpoint));
-			next_checkpoint = cur + checkpoint_bytes;
+			last_checkpoint = cur;
 		}
 
 		// delta time
@@ -371,7 +381,17 @@ inline void walk_track(midi_scanned_track& track, const midi_scan_options& optio
 				cur += length;
 
 				if (end_of_track)
+				{
 					ended = true;
+					// Some writers append a second EOT. Keep the same playback
+					// bounds as the serial walk without losing the seek index.
+					if (length == 0 && end - cur == 4 && cur[0] == 0 && cur[1] == 0xFF &&
+						cur[2] == 0x2F && cur[3] == 0)
+					{
+						track.end = cur;
+						cur = end;
+					}
+				}
 				break;
 			}
 			default:

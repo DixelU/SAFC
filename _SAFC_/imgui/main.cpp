@@ -178,8 +178,25 @@ ui::native_dialogs make_dialogs(GLFWwindow* window)
 	{
 		return one(file_dialog(window, midi, true, name, L"mid"));
 	};
+	// The suggested name's extension follows the chosen container.
 	d.save_video = [=](const std::wstring& name)
 	{
+		struct container
+		{
+			const wchar_t* extension;
+			const wchar_t* filter;
+		};
+		static constexpr container containers[] = {
+			{L"wmv", L"Windows Media video (*.wmv)\0*.wmv\0\0"},
+			{L"m4a", L"MPEG-4 audio (*.m4a)\0*.m4a\0\0"},
+			{L"flac", L"FLAC audio (*.flac)\0*.flac\0\0"},
+			{L"wma", L"Windows Media audio (*.wma)\0*.wma\0\0"},
+			{L"wav", L"WAV audio (*.wav)\0*.wav\0\0"},
+		};
+		const auto extension = std::filesystem::path(name).extension().wstring();
+		for (const auto& entry : containers)
+			if (extension.size() > 1 && _wcsicmp(extension.c_str() + 1, entry.extension) == 0)
+				return one(file_dialog(window, entry.filter, true, name, entry.extension));
 		return one(file_dialog(window, L"MPEG-4 video (*.mp4)\0*.mp4\0\0", true, name, L"mp4"));
 	};
 	d.save_data = [=](const std::wstring& name)
@@ -538,7 +555,8 @@ void draw_workspace_navigation(workspace& app, const workspace_layout& layout)
 		app.synth_open = true;
 		app.focus_synth = true;
 	}
-	if (panel_button("Video export", app.video_open, "Render the player view to MP4"))
+	if (panel_button("Video export", app.video_open,
+			"Render the player view to MP4 or WMV, or SYNCore's audio alone"))
 	{
 		app.video_open = true;
 		ImGui::SetWindowFocus("Player video render");
@@ -726,6 +744,8 @@ void draw_player(
 		else
 			ImGui::TextDisabled("%s", status_line->c_str());
 	}
+	else
+		app.playback.advance_hidden_visuals();
 	ui::end_folded_window();
 }
 
@@ -1027,8 +1047,10 @@ void render_workspace(workspace& app, piano_texture& piano, GLFWwindow* window)
 	draw_workspace_navigation(app, layout);
 	if (app.reset_layout && !layout.split)
 		app.focus_player = true;
-	if (app.player_open)
+	if (app.player_open && !glfwGetWindowAttrib(window, GLFW_ICONIFIED))
 		draw_player(app, piano, status, layout);
+	else
+		app.playback.advance_hidden_visuals();
 	if (app.synth_open)
 		draw_synth_settings(app, status, layout);
 
@@ -1416,6 +1438,7 @@ int run(bool smoke, bool workflows, const std::filesystem::path& capture_path, c
 	if (smoke && !workflows)
 		test = std::make_unique<smoke_run>(capture_path);
 	int workflow_frame = 0;
+	int video_frame = 0;
 	if (workflows)
 	{
 		const auto directory = std::filesystem::absolute(capture_path).parent_path();
@@ -1438,6 +1461,7 @@ int run(bool smoke, bool workflows, const std::filesystem::path& capture_path, c
 		glfwGetFramebufferSize(window, &width, &height);
 		if (!width || !height)
 		{
+			app.playback.advance_hidden_visuals();
 			glfwWaitEventsTimeout(.1);
 			continue;
 		}
@@ -1513,12 +1537,33 @@ int run(bool smoke, bool workflows, const std::filesystem::path& capture_path, c
 					app.editor_open = false;
 					app.analysis_open = true;
 				}
-				if (workflow_frame >= 9 && !app.analysis.busy())
+				if (video_frame == 0 && workflow_frame >= 9 && !app.analysis.busy())
 				{
 					if (!app.analysis.result())
 						throw std::runtime_error(app.analysis.status());
 					write_capture(capture_path.parent_path() / "analysis-workflow.bmp", width, height);
-					std::cout << "PASS: complete project/editor/analysis workspace GL composition\n";
+					app.analysis_open = false;
+					app.video_open = true;
+					video_frame = workflow_frame;
+				}
+				// The encoder list arrives from a background probe within a few hundred frames.
+				if (video_frame != 0 && workflow_frame == video_frame + 200)
+				{
+					write_capture(capture_path.parent_path() / "video-workflow.bmp", width, height);
+					app.video.reveal_advanced_options();
+				}
+				if (video_frame != 0 && workflow_frame == video_frame + 204)
+				{
+					write_capture(capture_path.parent_path() / "video-advanced-workflow.bmp", width, height);
+					auto audio = app.video.settings();
+					audio.audio_only = true;
+					audio.audio_codec = simple_player_video_audio_codec::flac;
+					app.video.set_settings(audio);
+				}
+				if (video_frame != 0 && workflow_frame == video_frame + 208)
+				{
+					write_capture(capture_path.parent_path() / "audio-workflow.bmp", width, height);
+					std::cout << "PASS: complete project/editor/analysis/video workspace GL composition\n";
 					break;
 				}
 				if (workflow_frame > 3000)
@@ -1566,6 +1611,12 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 		if (!smoke && !workflows && argc > 1)
 		{
 			const std::wstring argument = argv[1];
+			if (argument == L"--safor")
+			{
+				cli = true;
+				attach_command_line_console();
+				return ui::run_safor_cli({argv + 2, static_cast<std::size_t>(argc - 2)});
+			}
 			auto extension = std::filesystem::path(argument).extension().wstring();
 			std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
 			cli = extension == L".json" || argument == L"--help" || argument == L"/?" || argument == L"-?" ||

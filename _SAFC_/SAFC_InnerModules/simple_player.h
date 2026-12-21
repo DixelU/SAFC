@@ -30,17 +30,23 @@
 #include "single_midi_info_collector.h"
 #include "midi_track_scanner.h"
 #include "player_visuals.h"
+#include "timed_event_queue.h"
 #include "playback_event_source.h"
 #include "syncore_output.h"
 
 #define SIMPLE_PLAYER_FORCE_NO_INLINE
 #include <buffered_block_list.h>
-#include <buffered_queue_spsc.h>
 // __declspec(noinline)
 // __declspec(noinline)
 
 #ifndef GL_ARRAY_BUFFER
 #define GL_ARRAY_BUFFER 0x8892
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#endif
+#ifndef GL_STATIC_DRAW
+#define GL_STATIC_DRAW 0x88E4
 #endif
 #ifndef GL_DYNAMIC_DRAW
 #define GL_DYNAMIC_DRAW 0x88E8
@@ -79,12 +85,13 @@ struct simple_player
 	// Visuals viewport: see player_visuals.h.
 	using visuals_viewport = simple_player_visuals;
 
-	struct send_event
+	struct midi_timestamp
 	{
-		uint64_t time_us;	// target send time in microseconds from start
-		uint32_t short_msg;  // prepared MIDI short message (0 = invalid/empty)
-		std::optional<uint64_t> tick;
+		uint64_t time_us;
+		uint64_t tick;
+		bool operator==(const midi_timestamp&) const = default;
 	};
+	using message_queue = timed_event_queue<midi_timestamp, uint32_t>;
 
 	struct seek_held_note
 	{
@@ -103,7 +110,10 @@ struct simple_player
 		using note_list = std::list<seek_held_note>;
 		using note_iterator = note_list::iterator;
 
+		// Reuse nodes and per-key stacks throughout a seek. Dense passages
+		// often strike and release the same key thousands of times.
 		note_list active;
+		note_list spare;
 		std::unordered_map<uint64_t, std::vector<note_iterator>> pending;
 
 		static uint64_t identity(uint8_t key, size_t track_index, uint8_t channel)
@@ -115,10 +125,12 @@ struct simple_player
 		void note_on(uint8_t key, uint64_t time_us, size_t track_index,
 			uint8_t channel, uint8_t velocity)
 		{
-			active.push_back({time_us, track_index, key, channel, velocity});
-			auto note = active.end();
-			--note;
-			pending[identity(key, track_index, channel)].push_back(note);
+			if (spare.empty())
+				active.emplace_back();
+			else
+				active.splice(active.end(), spare, spare.begin());
+			active.back() = {time_us, track_index, key, channel, velocity};
+			pending[identity(key, track_index, channel)].push_back(std::prev(active.end()));
 		}
 
 		void note_off(uint8_t key, size_t track_index, uint8_t channel)
@@ -126,10 +138,8 @@ struct simple_player
 			auto found = pending.find(identity(key, track_index, channel));
 			if (found == pending.end() || found->second.empty())
 				return;
-			active.erase(found->second.back());
+			spare.splice(spare.end(), active, found->second.back());
 			found->second.pop_back();
-			if (found->second.empty())
-				pending.erase(found);
 		}
 	};
 
@@ -142,6 +152,18 @@ struct simple_player
 		uint8_t rsb; // running status byte
 		bool done;
 
+		std::span<const safc::midi_scan_checkpoint::held_note> held;
+		std::span<const safc::midi_scan_checkpoint::state_entry> controls;
+
+		// Checkpoint events precede the unread suffix of this same track.
+		tick_type next_tick() const
+		{
+			auto tick = next_event_tick;
+			if (!held.empty()) tick = (std::min)(tick, held.front().start_tick);
+			if (!controls.empty()) tick = (std::min)(tick, controls.front().tick);
+			return tick;
+		}
+
 		void init(const track_info& track)
 		{
 			position = track.begining;
@@ -150,6 +172,8 @@ struct simple_player
 			next_event_tick = 0;
 			rsb = 0;
 			done = false;
+			held = {};
+			controls = {};
 		}
 	};
 
@@ -157,12 +181,15 @@ struct simple_player
 	{
 		tick_type tick;
 		size_t track_index;
-		bool operator>(const track_event_ref& other) const { return tick > other.tick; }
+		// Equal ticks follow file order, independent of which tracks finished
+		// or where each track resumed after a seek.
+		bool operator>(const track_event_ref& other) const
+		{
+			return tick != other.tick ? tick > other.tick : track_index > other.track_index;
+		}
 	};
 
-	// Custom min-heap for track event scheduling.
-	// replace_top() merges pop+push into one sift-down: O(log n) instead of O(2 log n).
-	// Used in the parser inner loop where every event does pop+push.
+	// replace_top() merges pop+push into one sift-down per track run.
 	struct track_event_heap
 	{
 		std::vector<track_event_ref> data;
@@ -193,7 +220,6 @@ struct simple_player
 		}
 
 	private:
-		// operator> is tick > other.tick; min-heap: parent.tick <= child.tick
 		void sift_up(size_t i)
 		{
 			while (i > 0)
@@ -263,7 +289,7 @@ struct simple_player
 
 		// Lookahead buffer for pre-parsed MIDI messages (SPSC; parser throttles
 		// when it gets too far ahead in time or holds too many pending events).
-		dixelu::buffered_queue_spsc<send_event> send_buffer;
+		message_queue send_buffer;
 		std::atomic<bool> seeking_ff{false};		// parser is fast-forwarding (sender drains immediately)
 		std::atomic<bool> parser_done{false};	   // parser finished all events
 		std::atomic<uint64_t> parsed_up_to_us{0};   // how far ahead the parser has reached (in us)
@@ -311,8 +337,8 @@ struct simple_player
 	{
 		std::vector<track_info> tracks;
 		// Seek index, one ascending list per track (empty when the track was
-		// walked serially). A seek fast-forwards from the latest checkpoint at
-		// or before the target instead of from the start of the file.
+		// walked serially). A seek resumes at the latest checkpoint strictly
+		// before the first audible timestamp.
 		std::vector<std::vector<safc::midi_scan_checkpoint>> checkpoints;
 		std::map<uint64_t, uint32_t> tempo_tmp;
 		std::vector<std::pair<uint64_t, uint64_t>> time_map_mcsecs;
@@ -771,15 +797,14 @@ struct simple_player
 	// Stop playback completely
 	void stop()
 	{
-		{
-			std::lock_guard seek_lock(seek_request_mutex);
-			cancel_requested.store(true, std::memory_order_release);
-			state.seek_requested.store(false, std::memory_order_release);
-			state.stop_requested.store(true, std::memory_order_release);
+		std::lock_guard seek_lock(seek_request_mutex);
 
-			// If paused, unpause so threads can exit
-			state.paused.store(false, std::memory_order_release);
-		}
+		cancel_requested.store(true, std::memory_order_release);
+		state.seek_requested.store(false, std::memory_order_release);
+		state.stop_requested.store(true, std::memory_order_release);
+
+		// If paused, unpause so threads can exit
+		state.paused.store(false, std::memory_order_release);
 	}
 
 	// Cancel this dispatch, including a run that has not entered simple_run yet.
@@ -861,12 +886,16 @@ struct simple_player
 			const auto timeline_position = clamp_to_i64(audio_floor) +
 				std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
 			const auto floor_i64 = clamp_to_i64(audio_floor);
+
 			if (timeline_position <= floor_i64)
 				return audio_floor;
+
 			return static_cast<uint64_t>(timeline_position);
 		}
+
 		if (state.paused.load(std::memory_order_acquire))
 			return state.pause_position_us.load(std::memory_order_acquire);
+
 		return 0;
 	}
 
@@ -1014,11 +1043,13 @@ struct simple_player
 		state.current_time_us = current_us <= 0 ? 0 : static_cast<uint64_t>(current_us);
 		state.sender_position_us.store(state.current_time_us, std::memory_order_release);
 
-		const auto lookahead_i64 = clamp_to_i64(lookahead_us);
-		const int64_t target_i64 = current_us > (std::numeric_limits<int64_t>::max)() - lookahead_i64
-			? (std::numeric_limits<int64_t>::max)()
-			: current_us + lookahead_i64;
-		const uint64_t target_us = target_i64 <= 0 ? 0 : static_cast<uint64_t>(target_i64);
+		const auto horizon = visual_horizon(current_us, lookahead_us);
+		if (horizon < 0)
+			return !state.stop_requested;
+
+		const auto target_us = static_cast<uint64_t>(horizon);
+
+		std::lock_guard visuals_lock(state.visuals.access_mutex);
 
 		while (offline_visual.has_next_event && !state.stop_requested)
 		{
@@ -1030,12 +1061,11 @@ struct simple_player
 				break;
 
 			state.parsed_up_to_us.store(event.time_us, std::memory_order_release);
-			if (event.k == generated_event::kind::note_on)
-				state.visuals.push_note_on(event.key, event.time_us, event.track_index,
-					event.channel, event.velocity);
-			else if (event.k == generated_event::kind::note_off)
-				state.visuals.push_note_off(event.key, event.time_us, event.track_index,
-					event.channel);
+			if (event.key < visuals_viewport::key_count &&
+				(event.k == generated_event::kind::note_on || event.k == generated_event::kind::note_off))
+				state.visuals.apply_visual_event(event.time_us, {
+					visuals_viewport::make_color_id(event.track_index, event.channel),
+					event.key, event.k == generated_event::kind::note_on});
 
 			offline_visual.has_next_event =
 				offline_visual.source->next(offline_visual.next_event);
@@ -1074,76 +1104,34 @@ struct simple_player
 		state.track_states.resize(info.tracks.size());
 		const size_t real_track_count = info.tracks.size();
 
-		// Seek index. A track whose latest checkpoint lies at or before the
-		// target starts there: the checkpoint's held notes seed the tracker and
-		// its channel state is replayed at the original ticks through a virtual
-		// track in the heap, so later real events still override it in order.
-		struct virtual_track
-		{
-			const std::vector<safc::midi_scan_checkpoint::state_entry>* entries;
-			size_t cursor;
-		};
-		struct seeded_note
-		{
-			tick_type start_tick;
-			size_t track_index;
-			uint8_t key;
-			uint8_t channel;
-			uint8_t velocity;
-		};
-		std::vector<virtual_track> virtual_tracks;
-		std::vector<seeded_note> seeded_notes;
-		const tick_type seek_target_tick = fast_forwarding ? microseconds_to_tick(skip_to_us) : 0;
-
 		for (size_t i = 0; i < real_track_count; ++i)
 		{
 			auto& track = state.track_states[i];
 			track.init(info.tracks[i]);
 			tick_type base_tick = 0;
 
-			if (fast_forwarding && i < info.checkpoints.size() && !info.checkpoints[i].empty())
+			if (fast_forwarding && i < info.checkpoints.size())
 			{
-				const auto& checkpoints = info.checkpoints[i];
-				auto next = std::upper_bound(checkpoints.begin(), checkpoints.end(), seek_target_tick,
-					[](tick_type target, const safc::midi_scan_checkpoint& checkpoint)
+				if (const auto* checkpoint = safc::checkpoint_before(info.checkpoints[i], skip_to_us,
+					[this](tick_type tick) { return tick_to_microseconds(tick); }))
 				{
-					return target < checkpoint.tick;
-				});
-				if (next != checkpoints.begin())
-				{
-					const auto& checkpoint = *std::prev(next);
-					track.position = checkpoint.position;
-					track.rsb = checkpoint.running_status;
-					base_tick = checkpoint.tick;
-					for (const auto& note : checkpoint.held)
-						seeded_notes.push_back({note.start_tick, i, note.key, note.channel, note.velocity});
-					if (!checkpoint.state.empty())
-						virtual_tracks.push_back({&checkpoint.state, 0});
+					track.position = checkpoint->position;
+					track.rsb = checkpoint->running_status;
+					base_tick = checkpoint->tick;
+					track.held = checkpoint->held;
+					track.controls = checkpoint->state;
 				}
 			}
 
 			if (track.position < track.end)
 			{
 				track.next_event_tick = base_tick + get_vlv(track.position, track.end);
-				event_queue.push({track.next_event_tick, i});
+				event_queue.push({track.next_tick(), i});
 			}
 			else
 			{
 				track.done = true;
 			}
-		}
-
-		for (size_t v = 0; v < virtual_tracks.size(); ++v)
-			event_queue.push({virtual_tracks[v].entries->front().tick, real_track_count + v});
-
-		if (!seeded_notes.empty())
-		{
-			// Per-key visual lists and the tracker's stacks expect note-on order.
-			std::stable_sort(seeded_notes.begin(), seeded_notes.end(),
-				[](const seeded_note& a, const seeded_note& b) { return a.start_tick < b.start_tick; });
-			for (const auto& note : seeded_notes)
-				held_notes.note_on(note.key, tick_to_microseconds(note.start_tick),
-					note.track_index, note.channel, note.velocity);
 		}
 
 		state.active_tracks = info.tracks.size();
@@ -1204,27 +1192,25 @@ struct simple_player
 				auto ref = event_queue.top();
 				// pop/replace_top deferred until the end of this track's run
 
-				if (ref.track_index >= real_track_count)
+				auto& track = state.track_states[ref.track_index];
+				if (fast_forwarding && (!track.held.empty() || !track.controls.empty()))
 				{
-					// Channel state from a seek checkpoint, at the ticks it was
-					// set. Present only while fast-forwarding; it belongs at the
-					// seek boundary like every other reconstructed state.
-					auto& source = virtual_tracks[ref.track_index - real_track_count];
-					const auto& entries = *source.entries;
-					while (source.cursor < entries.size() && entries[source.cursor].tick == batch_tick)
+					// Replay the checkpoint in the same merge as live data. Notes
+					// from different tracks can span different checkpoint times.
+					while (!track.held.empty() && track.held.front().start_tick == batch_tick)
 					{
-						state.send_buffer.push({fast_forwarding ? skip_to_us : batch_time_us,
-							entries[source.cursor].message, batch_tick});
-						++source.cursor;
+						const auto& note = track.held.front();
+						held_notes.note_on(note.key, batch_time_us, ref.track_index, note.channel, note.velocity);
+						track.held = track.held.subspan(1);
 					}
-					if (source.cursor < entries.size())
-						event_queue.replace_top({entries[source.cursor].tick, ref.track_index});
-					else
-						event_queue.pop();
+					while (!track.controls.empty() && track.controls.front().tick == batch_tick)
+					{
+						state.send_buffer.push({skip_to_us, batch_tick}, track.controls.front().message);
+						track.controls = track.controls.subspan(1);
+					}
+					event_queue.replace_top({track.next_tick(), ref.track_index});
 					continue;
 				}
-
-				auto& track = state.track_states[ref.track_index];
 
 				if (track.done || track.position >= track.end)
 				{
@@ -1233,6 +1219,7 @@ struct simple_player
 						track.done = true;
 						--state.active_tracks;
 					}
+
 					event_queue.pop();
 					continue;
 				}
@@ -1366,8 +1353,7 @@ struct simple_player
 						// Reconstructed channel state belongs at the seek boundary.
 						// Historical timestamps would underflow against start_offset_us
 						// if the sender had not drained them before FF completed.
-						state.send_buffer.push({
-							fast_forwarding ? skip_to_us : batch_time_us, msg_to_send, batch_tick});
+						state.send_buffer.push({fast_forwarding ? skip_to_us : batch_time_us, batch_tick}, msg_to_send);
 
 						// Per-batch (outer) throttle only fires between unique
 						// ticks, so a single dense tick could otherwise push
@@ -1498,10 +1484,13 @@ struct simple_player
 			if (fast_forwarding && is_note)
 			{
 				if (ev.k == generated_event::kind::note_on && ev.velocity != 0)
+				{
 					held_notes.note_on(ev.key, batch_time_us, ev.track_index,
 						ev.channel, ev.velocity);
+				}
 				else
 					held_notes.note_off(ev.key, ev.track_index, ev.channel);
+
 				continue;
 			}
 
@@ -1516,8 +1505,8 @@ struct simple_player
 
 			if (ev.short_msg != 0)
 			{
-				state.send_buffer.push({
-					fast_forwarding ? skip_to_us : batch_time_us, ev.short_msg, ev.tick});
+				const auto time_us = fast_forwarding ? skip_to_us : batch_time_us;
+				state.send_buffer.push({time_us, ev.tick.value_or(time_us)}, ev.short_msg);
 
 				// Same intra-batch size cap as the file parser (sampled every 1024).
 				if ((++cap_check_counter & 1023u) == 0)
@@ -1548,11 +1537,6 @@ struct simple_player
 	// costs one clock read and one synth reference per run instead of per event.
 	SIMPLE_PLAYER_FORCE_NO_INLINE void sender_thread_func()
 	{
-		// Up to this many same-time events go to the output in one call.
-		constexpr size_t run_limit = 1024;
-		std::vector<syncore_short_message> run;
-		run.reserve(run_limit);
-
 		// The clock snapshot is copied under its mutex only after something
 		// changed it (resume, seek completion), tracked by a generation counter.
 		playback_clock_snapshot clock{};
@@ -1567,117 +1551,69 @@ struct simple_player
 			}
 		};
 
-		// Collects the run at the queue front: the events whose time_us equals
-		// the front's (any time while fast-forwarding). Stops before an empty
-		// message so that entry is popped on its own.
-		auto gather_run = [&](bool any_time)
-		{
-			run.clear();
-			uint64_t run_time = 0;
-			for (auto it = state.send_buffer.begin(); it != state.send_buffer.end(); ++it)
-			{
-				if (run.empty())
-					run_time = it->time_us;
-				else if (!any_time && it->time_us != run_time)
-					break;
-				if (it->short_msg == 0)
-					break;
-				run.push_back({it->short_msg, it->tick.value_or(it->time_us)});
-				if (run.size() == run_limit)
-					break;
-			}
-		};
-
 		// Sends the run and returns the accepted prefix length. The remainder
 		// stays queued: a pause waits for resume, a full synth queue is retried
 		// after a short sleep, and a stopped synth stops playback. Dropping a
 		// dense burst through the live-input API would trigger panic recovery
 		// and erase held carriers, so the file sender waits for capacity.
-		auto send_run = [&](std::optional<std::chrono::steady_clock::time_point> due)
+		auto send_run = [&](message_queue::run run, std::optional<std::chrono::steady_clock::time_point> due)
 		{
 			if (!syncore.active())
 			{
-				for (const auto& entry : run)
-					send_output_message(entry.message);
-				return run.size();
+				for (const auto message : run.events)
+					send_output_message(message);
+				return run.events.size();
 			}
+
 			size_t sent = 0;
-			while (sent < run.size() && !state.stop_requested.load(std::memory_order_acquire))
+			while (sent < run.events.size() && !state.stop_requested.load(std::memory_order_acquire))
 			{
 				if (!state.seeking_ff.load(std::memory_order_acquire) &&
 					state.paused.load(std::memory_order_acquire))
 					break;
+
 				syncore_send_result last = syncore_send_result::queued;
 				sent += syncore.try_send_short_messages(
-					std::span<const syncore_short_message>(run).subspan(sent), due, last);
-				if (sent == run.size())
+					run.events.subspan(sent), run.stamp.tick, due, last);
+				if (sent == run.events.size())
 					break;
+
 				if (last == syncore_send_result::unavailable)
 				{
 					set_last_output_error("SYNCore stopped while sending MIDI");
 					state.stop_requested.store(true, std::memory_order_release);
 					break;
 				}
+
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 			return sent;
-		};
-
-		auto pop_front_events = [&](size_t count)
-		{
-			for (size_t i = 0; i < count; ++i)
-				state.send_buffer.pop();
 		};
 
 		uint64_t last_published_us = ~0ULL;
 
 		while (!state.stop_requested)
 		{
-			// Fast-forward mode: drain buffer immediately, no timing
-			if (state.seeking_ff.load(std::memory_order_acquire))
+			const bool fast_forward = state.seeking_ff.load(std::memory_order_acquire);
+			if (!fast_forward && state.paused.load(std::memory_order_acquire))
 			{
-				// Parser resets the clock when FF completes; the generation
-				// counter makes the next timed run re-read it.
-				last_published_us = ~0ULL;
-
-				if (!state.send_buffer.empty())
-				{
-					if (state.send_buffer.front().short_msg == 0)
-					{
-						state.send_buffer.pop();
-						continue;
-					}
-					gather_run(true);
-					pop_front_events(send_run({}));
-					continue;
-				}
-
-				// Buffer empty during FF - parser is still filling it
-				if (state.parser_done.load(std::memory_order_acquire))
-					break;
-				std::this_thread::yield();
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				continue;
 			}
 
-			// handle pause - wait until unpaused
-			if (state.paused.load(std::memory_order_acquire))
+			// EOF is published after the last message. Read it before sampling
+			// the queue so a concurrent final push cannot be mistaken for EOF.
+			const bool finished = state.parser_done.load(std::memory_order_acquire);
+			auto run = state.send_buffer.front();
+			if (run.events.empty())
 			{
-				// Wait until resumed or stopped
-				while (state.paused.load(std::memory_order_acquire) && !state.stop_requested)
-					std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
-				if (state.stop_requested)
+				if (finished)
 					break;
-			}
-
-			if (state.stop_requested)
-				break;
-
-			if (state.send_buffer.empty())
-			{
-				// buffer empty - check if parser is done
-				if (state.parser_done.load(std::memory_order_acquire))
-					break; // all done
+				if (fast_forward)
+				{
+					std::this_thread::yield();
+					continue;
+				}
 
 				// With no queued event there is nothing else to publish the playback
 				// clock. Keep it moving so the parser can cross a long (> lookahead)
@@ -1692,13 +1628,17 @@ struct simple_player
 				continue;
 			}
 
-			const auto& front = state.send_buffer.front();
-			if (front.short_msg == 0)
+			run.events = run.events.first((std::min)(run.events.size(), size_t{1024}));
+			if (fast_forward)
 			{
-				state.send_buffer.pop();
+				// Restored notes are published after fast-forward ends; they must
+				// observe the new pause state and clock even if front() saw one.
+				if (state.seeking_ff.load(std::memory_order_acquire))
+					state.send_buffer.pop(send_run(run, {}));
+				last_published_us = ~0ULL;
 				continue;
 			}
-			const uint64_t run_time_us = front.time_us;
+			const uint64_t run_time_us = run.stamp.time_us;
 
 			// update current position for UI and parser throttling
 			// (only when it changes - events in a burst share one timestamp)
@@ -1718,6 +1658,7 @@ struct simple_player
 				!state.paused.load(std::memory_order_acquire))
 			{
 				refresh_clock();
+
 				const uint64_t target_us = run_time_us > clock.start_offset_us
 					? run_time_us - clock.start_offset_us : 0;
 				const int64_t target_elapsed_us = clamp_to_i64(target_us);
@@ -1725,6 +1666,7 @@ struct simple_player
 				const auto elapsed = std::chrono::steady_clock::now() - clock.start_time;
 				const int64_t elapsed_us =
 					std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+
 				if (elapsed_us >= target_elapsed_us)
 					break;
 
@@ -1742,8 +1684,7 @@ struct simple_player
 				continue;
 
 			// send the run
-			gather_run(false);
-			pop_front_events(send_run(due));
+			state.send_buffer.pop(send_run(run, due));
 		}
 	}
 
@@ -1894,6 +1835,11 @@ struct simple_player
 		}
 		else
 			all_notes_off();
+
+		// Both queue endpoints have exited. An early stop can leave the
+		// entire parser lookahead pending, even when the player is hidden.
+		state.send_buffer.clear();
+		state.visuals.reset();
 		state.playing.store(false, std::memory_order_release);
 	}
 
@@ -2006,6 +1952,7 @@ struct simple_player
 		gl_buffer_api gl_buffers;
 		std::array<gpu_note_mirror, 2> gpu_rings;
 		std::vector<gpu_note_vertex> gpu_staging;
+		GLuint note_indices = 0;
 		uint32_t geometry_generation = 1;	// bumped when key quads move
 		uint8_t key_index[128] = {};		// key -> keyboard index (inverse of key_n)
 
@@ -2021,12 +1968,17 @@ struct simple_player
 		{
 			if (!gl_buffers.available)
 				return;
+
 			for (auto& mirror : gpu_rings)
 			{
 				if (mirror.buffer)
 					gl_buffers.delete_buffers(1, &mirror.buffer);
 				mirror = {};
 			}
+
+			if (note_indices)
+				gl_buffers.delete_buffers(1, &note_indices);
+			note_indices = 0;
 		}
 
 		static float seconds_since(uint64_t time_us, uint64_t epoch_us) noexcept
@@ -2113,8 +2065,10 @@ struct simple_player
 			{
 				mirror.layout_generation = ring.layout_generation;
 				mirror.geometry_generation = geometry_generation;
+				// Keep coordinates stable as the visible ring grows or compacts.
+				if (!mirror.capacity || rebase)
+					mirror.epoch_us = current_us > 0 ? static_cast<uint64_t>(current_us) : 0;
 				mirror.capacity = ring.capacity();
-				mirror.epoch_us = current_us > 0 ? static_cast<uint64_t>(current_us) : 0;
 				gl_buffers.buffer_data(GL_ARRAY_BUFFER,
 					static_cast<gl_buffer_api::gl_sizeiptr>(mirror.capacity * 4 * sizeof(gpu_note_vertex)),
 					nullptr, GL_DYNAMIC_DRAW);
@@ -2122,9 +2076,9 @@ struct simple_player
 				size_t remaining = ring.range();
 				while (remaining)
 				{
-					const size_t run = std::min(remaining, ring.capacity() - slot);
+					const size_t run = std::min({remaining, ring.capacity() - slot, NOTE_BATCH});
 					upload_slots(ring, mirror, slot, run);
-					slot = 0;
+					slot = (slot + run) & ring.mask();
 					remaining -= run;
 				}
 				ring.clear_dirty();
@@ -2146,6 +2100,37 @@ struct simple_player
 			bool outlines = false;
 		};
 
+		static constexpr size_t NOTE_BATCH = (size_t{UINT16_MAX} + 1) / 4;
+		static constexpr size_t OUTLINE_OFFSET = NOTE_BATCH * 6 * sizeof(uint16_t);
+
+		auto ensure_note_indices() -> bool
+		{
+			if (note_indices)
+				return true;
+
+			// Vertex offsets select each batch, so both rings can reuse the same 16-bit indices.
+			std::vector<uint16_t> indices(NOTE_BATCH * 14);
+			auto fill = indices.begin();
+			auto outline = fill + NOTE_BATCH * 6;
+			for (size_t i = 0; i < NOTE_BATCH; ++i)
+			{
+				const auto a = static_cast<uint16_t>(i * 4);
+				const auto b = static_cast<uint16_t>(a + 1);
+				const auto c = static_cast<uint16_t>(a + 2);
+				const auto d = static_cast<uint16_t>(a + 3);
+				fill = std::ranges::copy(std::array{a, b, c, a, c, d}, fill).out;
+				outline = std::ranges::copy(std::array{a, b, b, c, c, d, d, a}, outline).out;
+			}
+			gl_buffers.gen_buffers(1, &note_indices);
+			if (!note_indices)
+				return false;
+
+			gl_buffers.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, note_indices);
+			gl_buffers.buffer_data(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(uint16_t), indices.data(), GL_STATIC_DRAW);
+			gl_buffers.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+			return true;
+		}
+
 		// Opaque fills, then (within the outline limit) the quad edges in the
 		// vertex colour scaled by its alpha: a quarter of the note colour, the
 		// CPU path's border colour. The scale uses only the source colour, so
@@ -2155,20 +2140,23 @@ struct simple_player
 			if (ring.count == 0 || ring.buffer == 0)
 				return;
 			gl_buffers.bind_buffer(GL_ARRAY_BUFFER, ring.buffer);
-			glVertexPointer(2, GL_FLOAT, sizeof(gpu_note_vertex),
-				reinterpret_cast<const void*>(std::uintptr_t{0}));
-			glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(gpu_note_vertex),
-				reinterpret_cast<const void*>(std::uintptr_t{offsetof(gpu_note_vertex, r)}));
 
-			auto draw_ranges = [&]()
+			auto draw_ranges = [&](GLenum primitive, size_t indices_per_note, size_t index_offset)
 			{
 				size_t slot = ring.first_slot;
 				size_t remaining = ring.count;
 				while (remaining)
 				{
-					const size_t run = std::min(remaining, ring.capacity - slot);
-					glDrawArrays(GL_QUADS, static_cast<GLint>(slot * 4), static_cast<GLsizei>(run * 4));
-					slot = 0;
+					const size_t run = std::min({remaining, ring.capacity - slot, NOTE_BATCH});
+					const size_t vertex_offset = slot * 4 * sizeof(gpu_note_vertex);
+					glVertexPointer(2, GL_FLOAT, sizeof(gpu_note_vertex), reinterpret_cast<const void*>(vertex_offset));
+					glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(gpu_note_vertex),
+						reinterpret_cast<const void*>(vertex_offset + offsetof(gpu_note_vertex, r)));
+					glDrawElements(primitive, static_cast<GLsizei>(run * indices_per_note), GL_UNSIGNED_SHORT,
+						reinterpret_cast<const void*>(index_offset));
+					slot += run;
+					if (slot == ring.capacity)
+						slot = 0;
 					remaining -= run;
 				}
 			};
@@ -2186,15 +2174,13 @@ struct simple_player
 			// it was cleared with.
 			glColorMask(color_mask[0], color_mask[1], color_mask[2], GL_FALSE);
 			glDisable(GL_BLEND);
-			draw_ranges();
+			draw_ranges(GL_TRIANGLES, 6, 0);
 
 			if (ring.outlines)
 			{
 				glEnable(GL_BLEND);
 				glBlendFunc(GL_SRC_ALPHA, GL_ZERO);
-				glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-				draw_ranges();
-				glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+				draw_ranges(GL_LINES, 8, OUTLINE_OFFSET);
 			}
 
 			glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
@@ -2554,20 +2540,54 @@ struct simple_player
 		draw_at(data, get_visual_position_us());
 	}
 
+	static int64_t visual_horizon(int64_t now, uint64_t lookahead_us)
+	{
+		const auto ahead = clamp_to_i64(lookahead_us);
+		return now > INT64_MAX - ahead ? INT64_MAX : now + ahead;
+	}
+
+	int64_t visual_frame_time(const draw_data& data, int64_t now) const
+	{
+		if (!data.enable_simulated_lag)
+			return now;
+		const auto parsed = clamp_to_i64(state.parsed_up_to_us.load(std::memory_order_relaxed));
+		return (std::min)(now, parsed - clamp_to_i64(data.scroll_window_us));
+	}
+
+	// The CPU overlap renderer includes a 1% margin at the top of the roll.
+	static uint64_t visual_lookahead(uint64_t window_us)
+	{
+		const auto window = clamp_to_i64(window_us);
+		return static_cast<uint64_t>(visual_horizon(window, window / 100 + 1));
+	}
+
+	static int64_t visual_cutoff(int64_t now, uint64_t window_us)
+	{
+		const auto window = clamp_to_i64(window_us);
+		return now <= window ? 0 : now - window;
+	}
+
+	void advance_hidden_visuals(draw_data& data)
+	{
+		data.release_gpu();
+		const auto now = visual_frame_time(data, get_visual_position_us());
+		try
+		{
+			auto& visuals = get_visuals();
+			std::lock_guard lock(visuals.access_mutex);
+			visuals.cull_expired(visual_cutoff(now, data.scroll_window_us), now);
+		}
+		catch (const std::bad_alloc&)
+		{
+			handle_memory_failure(true);
+		}
+	}
+
 	SIMPLE_PLAYER_FORCE_NO_INLINE void draw_at(draw_data& data, int64_t current_us)
 	{
 		constexpr int total_white = draw_data::white_keys_count();
 		auto& visuals = get_visuals();
-
-		if (data.enable_simulated_lag)
-		{
-			const auto max = clamp_to_i64(
-				state.parsed_up_to_us.load(std::memory_order_relaxed));
-			const auto latest_visible_start = max - clamp_to_i64(data.scroll_window_us);
-
-			if (current_us > latest_visible_start)
-				current_us = latest_visible_start;
-		}
+		current_us = visual_frame_time(data, current_us);
 
 		// draw falling notes
 		draw_data::color keyboard_colors[128];
@@ -2584,7 +2604,8 @@ struct simple_player
 			// lock against visuals.reset() which may be called by playback_thread on seek/restart.
 			std::lock_guard<std::mutex> visuals_lock(visuals.access_mutex);
 
-			visuals.cull_expired(current_us - clamp_to_i64(data.scroll_window_us));
+			visuals.cull_expired(visual_cutoff(current_us, data.scroll_window_us),
+				visual_horizon(current_us, visual_lookahead(data.scroll_window_us)));
 			visuals.advance_key_state(current_us);
 
 			for (int index = 0; index < 128; ++index)
@@ -2601,6 +2622,9 @@ struct simple_player
 			}
 
 			gpu = data.gpu_notes_enabled && data.gl_buffers.ensure();
+			if (gpu && !data.note_indices &&
+				std::ranges::any_of(visuals.rings, [](const auto& ring) -> bool { return ring.range() != 0; }))
+				gpu = data.ensure_note_indices();
 			if (gpu)
 			{
 				for (size_t ring_index = 0; ring_index < visuals.rings.size(); ++ring_index)
@@ -2650,6 +2674,7 @@ struct simple_player
 			const double window_seconds = static_cast<double>(data.scroll_window_us) * 1e-6;
 			glTranslatef(0.f, top, 0.f);
 			glScalef(1.f, static_cast<float>(static_cast<double>(data.height) / window_seconds), 1.f);
+			data.gl_buffers.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, data.note_indices);
 			for (size_t ring_index = 0; ring_index < gpu_draws.size(); ++ring_index)
 			{
 				// Each ring has its own epoch; the scroll offset is per ring.
@@ -2664,6 +2689,7 @@ struct simple_player
 			glPopMatrix();
 			glDisable(GL_CLIP_PLANE0);
 			glDisable(GL_CLIP_PLANE1);
+			data.gl_buffers.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 			data.gl_buffers.bind_buffer(GL_ARRAY_BUFFER, 0);
 		}
 		else if (!data.note_verts.empty())
@@ -2929,6 +2955,13 @@ private:
 	void complete_fast_forward(uint64_t position_us, bool pause_after_seek,
 		seek_note_tracker* held_notes = nullptr)
 	{
+		// Release the seek cache before starting the playback clock.
+		if (held_notes)
+		{
+			held_notes->pending.clear();
+			held_notes->spare.clear();
+		}
+
 		state.current_time_us = position_us;
 		state.sender_position_us.store(position_us, std::memory_order_release);
 		state.parsed_up_to_us.store(position_us, std::memory_order_release);
@@ -2961,11 +2994,10 @@ private:
 		if (held_notes)
 		{
 			for (const auto& note : held_notes->active)
-				state.send_buffer.push({position_us, make_smsg(
+				state.send_buffer.push({position_us, position_us}, make_smsg(
 					static_cast<uint8_t>(0x90 | (note.channel & 0x0F)),
-					note.key, note.velocity)});
+					note.key, note.velocity));
 			held_notes->active.clear();
-			held_notes->pending.clear();
 		}
 	}
 
@@ -3042,35 +3074,6 @@ private:
 			short_msg = direct_send;
 	}
 
-	// Inverse of tick_to_microseconds over the tempo map: the latest tick whose
-	// time is at or before time_us. Used to pick seek checkpoints.
-	tick_type microseconds_to_tick(uint64_t time_us) const
-	{
-		if (info.ppq == 0)
-			return 0;
-		const uint64_t default_tick = (time_us * info.ppq) / 500000ULL;
-		if (info.time_map_mcsecs.empty())
-			return default_tick;
-
-		auto it = std::upper_bound(
-			info.time_map_mcsecs.begin(),
-			info.time_map_mcsecs.end(),
-			time_us,
-			[](uint64_t t, const std::pair<uint64_t, uint64_t>& entry)
-		{
-			return t < entry.second;
-		});
-		if (it == info.time_map_mcsecs.begin())
-			return default_tick;
-
-		--it;
-		auto tempo_it = info.tempo_tmp.find(it->first);
-		const uint64_t tempo = (tempo_it != info.tempo_tmp.end()) ? tempo_it->second : 500000;
-		if (tempo == 0)
-			return it->first;
-		return it->first + ((time_us - it->second) * info.ppq) / tempo;
-	}
-
 	SIMPLE_PLAYER_FORCE_NO_INLINE void update_tempo_cache_at(size_t index) const
 	{
 		tcache.current_index = index;
@@ -3143,9 +3146,9 @@ private:
 			info.time_map_mcsecs.end(),
 			tick,
 			[](tick_type t, const std::pair<uint64_t, uint64_t>& entry)
-		{
-			return t < entry.first;
-		}
+			{
+				return t < entry.first;
+			}
 		);
 
 		if (it == info.time_map_mcsecs.begin())

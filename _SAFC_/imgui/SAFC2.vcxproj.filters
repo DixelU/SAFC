@@ -45,6 +45,9 @@
     <ClCompile Include="editor_panel.cpp">
       <Filter>ImGui frontend</Filter>
     </ClCompile>
+    <ClCompile Include="meta_event_editor.cpp">
+      <Filter>ImGui frontend</Filter>
+    </ClCompile>
     <ClCompile Include="analysis_panel.cpp">
       <Filter>ImGui frontend</Filter>
     </ClCompile>
@@ -73,6 +76,9 @@
       <Filter>Shared application</Filter>
     </ClCompile>
     <ClCompile Include="..\SAFC_InnerModules\midi_editor_tools.cpp">
+      <Filter>Processing and playback</Filter>
+    </ClCompile>
+    <ClCompile Include="..\SAFC_InnerModules\safor.cpp">
       <Filter>Processing and playback</Filter>
     </ClCompile>
     <ClCompile Include="..\SAFC_InnerModules\compressed_midi_event_source.cpp">
@@ -131,6 +137,9 @@
     <ClInclude Include="editor_panel.h">
       <Filter>ImGui frontend</Filter>
     </ClInclude>
+    <ClInclude Include="meta_event_editor.h">
+      <Filter>ImGui frontend</Filter>
+    </ClInclude>
     <ClInclude Include="folded_theme.h">
       <Filter>ImGui frontend</Filter>
     </ClInclude>
@@ -170,17 +179,11 @@
     <ClInclude Include="..\app\project_model.h">
       <Filter>Shared application</Filter>
     </ClInclude>
-    <ClInclude Include="..\app\app_workers.h">
-      <Filter>Shared application</Filter>
-    </ClInclude>
     <ClInclude Include="..\JSON\JSON.h">
       <Filter>JSON</Filter>
     </ClInclude>
     <ClInclude Include="..\JSON\JSONValue.h">
       <Filter>JSON</Filter>
-    </ClInclude>
-    <ClInclude Include="..\consts.h">
-      <Filter>Resources</Filter>
     </ClInclude>
     <ClInclude Include="..\resource.h">
       <Filter>Resources</Filter>
@@ -233,6 +236,12 @@
     <ClInclude Include="..\SAFC_InnerModules\simple_player_video_export.h">
       <Filter>Processing and playback</Filter>
     </ClInclude>
+    <ClInclude Include="..\SAFC_InnerModules\video_frame_conversion.h">
+      <Filter>Processing and playback</Filter>
+    </ClInclude>
+    <ClInclude Include="..\SAFC_InnerModules\video_parameter_sets.h">
+      <Filter>Processing and playback</Filter>
+    </ClInclude>
     <ClInclude Include="..\SAFC_InnerModules\single_midi_info_collector.h">
       <Filter>Processing and playback</Filter>
     </ClInclude>
@@ -240,6 +249,9 @@
       <Filter>Processing and playback</Filter>
     </ClInclude>
     <ClInclude Include="..\SAFC_InnerModules\single_midi_processor_lean.h">
+      <Filter>Processing and playback</Filter>
+    </ClInclude>
+    <ClInclude Include="..\SAFC_InnerModules\safor.h">
       <Filter>Processing and playback</Filter>
     </ClInclude>
     <ClInclude Include="..\SAFC_InnerModules\syncore_output.h">

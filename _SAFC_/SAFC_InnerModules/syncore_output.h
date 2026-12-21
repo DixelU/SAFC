@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,14 +22,12 @@ inline syncore_phase_mode syncore_phase_mode_from_stored(std::uint32_t value) no
 	return value >= 1 && value <= 4 ? syncore_phase_mode::analytic : syncore_phase_mode::coherent;
 }
 
-enum class syncore_send_result { queued, full, unavailable };
+// %LOCALAPPDATA%\SAFC\SYNCore\phase-cache: analytic-mode sample quadratures
+// persisted between sessions. Empty when LOCALAPPDATA is unavailable, which
+// disables the disk cache.
+std::filesystem::path syncore_phase_disk_cache_directory();
 
-// One element of a same-time run the file sender hands to the synth at once.
-struct syncore_short_message
-{
-	std::uint32_t message = 0;
-	std::optional<std::uint64_t> tick;
-};
+enum class syncore_send_result { queued, full, unavailable };
 
 struct syncore_preferences
 {
@@ -84,7 +83,7 @@ public:
 	// while holding the synth reference once instead of once per message.
 	// Returns how many were queued; 'last' says why a shorter prefix stopped
 	// (full or unavailable) and is 'queued' when every message went through.
-	std::size_t try_send_short_messages(std::span<const syncore_short_message> messages,
+	std::size_t try_send_short_messages(std::span<const std::uint32_t> messages, std::uint64_t tick,
 		std::optional<std::chrono::steady_clock::time_point> due,
 		syncore_send_result& last) noexcept;
 	bool active() const noexcept;

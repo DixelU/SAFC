@@ -162,6 +162,61 @@ void editor_snapshot_checks()
     }
     editor->clear_selection();
     compare_display_snapshot(*editor);
+
+    // Compact history folds overlay edits/deletions/inserts into a fresh sorted
+    // base, releases undo/redo, and keeps notes, ids, selection and modified flag.
+    editor->select_rect(0, 20000, 0, 127);
+    editor->move_selected_notes(23, 1);
+    editor->change_velocity_selected(77);
+    editor->insert_note(1234, 4321, 70, 110, 3, 2);
+    editor->select_rect(0, 1000, 0, 127);
+    const auto selected_for_erase = editor->get_selected_ids();
+    editor->erase_notes(std::vector<midi_editor::note_id_type>(selected_for_erase.begin(), selected_for_erase.end()));
+    editor->select_rect(2000, 4000, 0, 127);
+    editor->undo(); // leave an entry on both undo and redo stacks
+    editor->mark_saved();
+    const auto before_compact = editor->get_all_notes();
+    const auto selected_before_compact = editor->get_selected_ids();
+    const auto stats_before_compact = editor->get_history_stats();
+    require(stats_before_compact.edited_notes > 0 && stats_before_compact.suppressed_notes > 0 &&
+        stats_before_compact.undo_steps > 0 && stats_before_compact.redo_steps > 0,
+        "Compaction fixture did not create overlay edits and undo/redo history");
+    auto expected_max_end = midi_editor::tick_type(0);
+    for (const auto& note : before_compact)
+        expected_max_end = std::max(expected_max_end, note.end_tick);
+
+    const auto compacted = editor->compact_history();
+    require(compacted.merged_notes == stats_before_compact.edited_notes,
+        "Compaction did not report the folded overlay notes");
+    require(compacted.discarded_undo_steps == stats_before_compact.undo_steps &&
+        compacted.discarded_redo_steps == stats_before_compact.redo_steps,
+        "Compaction did not report the discarded history steps");
+    const auto stats_after_compact = editor->get_history_stats();
+    require(stats_after_compact.edited_notes == 0 && stats_after_compact.suppressed_notes == 0 &&
+        stats_after_compact.undo_steps == 0 && stats_after_compact.redo_steps == 0,
+        "Compaction left overlay or history state behind");
+    require(!editor->is_modified(), "Compaction changed the modified flag");
+    require(editor->get_note_count() == before_compact.size(), "Compaction changed the note count");
+    require(editor->get_all_notes() == before_compact, "Compaction changed note content or order");
+    require(editor->get_selected_ids() == selected_before_compact, "Compaction changed the selection");
+    require(editor->get_total_ticks() == expected_max_end, "Compaction changed the total length");
+    compare_display_snapshot(*editor);
+
+    editor->undo();
+    editor->redo();
+    require(editor->get_all_notes() == before_compact, "Compaction did not clear undo/redo history");
+
+    // The rebuilt base and id table must keep working for later edits/undo.
+    const auto target = before_compact.front();
+    editor->select_note(target.id);
+    editor->move_selected_notes(10, 0);
+    require(editor->get_all_notes() != before_compact, "Move after compaction had no effect");
+    editor->undo();
+    require(editor->get_all_notes() == before_compact, "Undo after compaction did not restore the note");
+    editor->insert_note(50, 100, 61, 100, 0, 0);
+    editor->undo();
+    require(editor->get_all_notes() == before_compact, "Insert undo after compaction did not restore the score");
+    require(editor->get_note_count() == before_compact.size(), "Post-compaction edits changed the note count");
 }
 }
 

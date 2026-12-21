@@ -224,30 +224,18 @@ struct tempo_clock
 		cache(static_cast<std::size_t>(it - time_map->begin()));
 		return base_us + ((tick - base_tick) * current_tempo) / ppq;
 	}
-
-	std::uint64_t to_tick(std::uint64_t time_us) const
-	{
-		const std::uint64_t default_tick = (time_us * ppq) / default_tempo;
-		if (time_map->empty())
-			return default_tick;
-		auto it = std::upper_bound(time_map->begin(), time_map->end(), time_us,
-			[](std::uint64_t t, const std::pair<std::uint64_t, std::uint64_t>& entry) { return t < entry.second; });
-		if (it == time_map->begin())
-			return default_tick;
-		--it;
-		auto found = tempo->find(it->first);
-		const std::uint64_t at_tempo = found != tempo->end() ? found->second : default_tempo;
-		if (at_tempo == 0)
-			return it->first;
-		return it->first + ((time_us - it->second) * ppq) / at_tempo;
-	}
 };
 
-// Min-heap keyed by tick; replace_top() merges pop+push into one sift-down.
+// Use the same file-order tie break as the mapped player.
 struct merge_ref
 {
 	std::uint64_t tick;
 	std::size_t index;
+
+	bool operator<(const merge_ref& other) const noexcept
+	{
+		return tick != other.tick ? tick < other.tick : index < other.index;
+	}
 };
 
 struct merge_heap
@@ -264,7 +252,7 @@ struct merge_heap
 		while (i > 0)
 		{
 			const std::size_t parent = (i - 1) >> 1;
-			if (data[parent].tick <= data[i].tick)
+			if (!(data[i] < data[parent]))
 				break;
 			std::swap(data[i], data[parent]);
 			i = parent;
@@ -297,8 +285,8 @@ private:
 			std::size_t smallest = i;
 			const std::size_t left = 2 * i + 1;
 			const std::size_t right = 2 * i + 2;
-			if (left < n && data[left].tick < data[smallest].tick) smallest = left;
-			if (right < n && data[right].tick < data[smallest].tick) smallest = right;
+			if (left < n && data[left] < data[smallest]) smallest = left;
+			if (right < n && data[right] < data[smallest]) smallest = right;
 			if (smallest == i)
 				break;
 			std::swap(data[i], data[smallest]);
@@ -497,9 +485,8 @@ struct prepared_midi_event_source::impl
 		}
 	}
 
-	// Positions every track (at its start, or at its latest checkpoint at or
-	// before target_tick) and restarts the pipeline.
-	void restart(std::uint64_t target_tick, bool use_checkpoints)
+	// Resume each track before the target timestamp, or at its start.
+	void restart(std::uint64_t target_us)
 	{
 		std::unique_lock lock(mutex);
 		++generation;
@@ -526,41 +513,36 @@ struct prepared_midi_event_source::impl
 			track.cursor.running_status = 0;
 			track.cursor.exhausted = scanned.begin >= scanned.end;
 
-			if (use_checkpoints && !scanned.checkpoints.empty())
+			if (const auto* checkpoint = safc::checkpoint_before(scanned.checkpoints, target_us,
+				[this](std::uint64_t tick) { return clock.to_us(tick); }))
 			{
-				auto next = std::upper_bound(scanned.checkpoints.begin(), scanned.checkpoints.end(), target_tick,
-					[](std::uint64_t t, const safc::midi_scan_checkpoint& c) { return t < c.tick; });
-				if (next != scanned.checkpoints.begin())
-				{
-					const auto& checkpoint = *std::prev(next);
-					track.cursor.position = checkpoint.position;
-					track.cursor.tick = checkpoint.tick;
-					track.cursor.running_status = checkpoint.running_status;
-					track.cursor.exhausted = checkpoint.position >= scanned.end;
+				track.cursor.position = checkpoint->position;
+				track.cursor.tick = checkpoint->tick;
+				track.cursor.running_status = checkpoint->running_status;
+				track.cursor.exhausted = checkpoint->position >= scanned.end;
 
-					// Snapshot entries at their original ticks, in arrival order:
-					// the player's fast-forward then rebuilds channel state and
-					// held notes exactly as a replay from tick zero would.
-					struct tagged { std::uint32_t order; compact_event event; };
-					std::vector<tagged> entries;
-					entries.reserve(checkpoint.held.size() + checkpoint.state.size());
-					for (const auto& note : checkpoint.held)
-						entries.push_back({note.order, {note.start_tick,
-							pack(static_cast<std::uint8_t>(0x90 | (note.channel & 0x0F)), note.key, note.velocity),
-							static_cast<std::uint8_t>(generated_event::kind::note_on),
-							note.key, note.velocity, note.channel}});
-					for (const auto& entry : checkpoint.state)
-						entries.push_back({entry.order, {entry.tick, entry.message,
-							static_cast<std::uint8_t>(generated_event::kind::control),
-							static_cast<std::uint8_t>((entry.message >> 8) & 0x7F),
-							static_cast<std::uint8_t>((entry.message >> 16) & 0x7F),
-							static_cast<std::uint8_t>(entry.message & 0x0F)}});
-					std::sort(entries.begin(), entries.end(),
-						[](const tagged& a, const tagged& b) { return a.order < b.order; });
-					track.virtual_events.reserve(entries.size());
-					for (const auto& entry : entries)
-						track.virtual_events.push_back(entry.event);
-				}
+				// Snapshot entries at their original ticks, in arrival order:
+				// the player's fast-forward then rebuilds channel state and
+				// held notes exactly as a replay from tick zero would.
+				struct tagged { std::uint32_t order; compact_event event; };
+				std::vector<tagged> entries;
+				entries.reserve(checkpoint->held.size() + checkpoint->state.size());
+				for (const auto& note : checkpoint->held)
+					entries.push_back({note.order, {note.start_tick,
+						pack(static_cast<std::uint8_t>(0x90 | (note.channel & 0x0F)), note.key, note.velocity),
+						static_cast<std::uint8_t>(generated_event::kind::note_on),
+						note.key, note.velocity, note.channel}});
+				for (const auto& entry : checkpoint->state)
+					entries.push_back({entry.order, {entry.tick, entry.message,
+						static_cast<std::uint8_t>(generated_event::kind::control),
+						static_cast<std::uint8_t>((entry.message >> 8) & 0x7F),
+						static_cast<std::uint8_t>((entry.message >> 16) & 0x7F),
+						static_cast<std::uint8_t>(entry.message & 0x0F)}});
+				std::sort(entries.begin(), entries.end(),
+					[](const tagged& a, const tagged& b) { return a.order < b.order; });
+				track.virtual_events.reserve(entries.size());
+				for (const auto& entry : entries)
+					track.virtual_events.push_back(entry.event);
 			}
 
 			if (!track.cursor.exhausted)
@@ -575,11 +557,11 @@ struct prepared_midi_event_source::impl
 		for (std::size_t i = 0; i < real_count; ++i)
 		{
 			auto& track = tracks[i];
+			if (!track.cursor.exhausted || !track.ready.empty())
+				take_page(i, lock);
 			if (!track.virtual_events.empty())
-				heap.push({track.virtual_events.front().tick, real_count + i});
-			if (track.cursor.exhausted && track.ready.empty())
-				continue;
-			if (take_page(i, lock))
+				heap.push({track.virtual_events.front().tick, i});
+			else if (!track.page.empty())
 				heap.push({track.page.front().tick, i});
 		}
 		started = true;
@@ -588,29 +570,29 @@ struct prepared_midi_event_source::impl
 	bool next(generated_event& out)
 	{
 		if (!started)
-			restart(0, false);
+			restart(0);
 
-		const std::size_t real_count = tracks.size();
 		while (!heap.empty())
 		{
 			const merge_ref top = heap.top();
-			if (top.index >= real_count)
+			auto& track = tracks[top.index];
+			if (track.virtual_index < track.virtual_events.size())
 			{
-				auto& track = tracks[top.index - real_count];
 				const auto& event = track.virtual_events[track.virtual_index++];
-				emit(event, top.index - real_count, out);
+				emit(event, top.index, out);
 				if (track.virtual_index < track.virtual_events.size())
 				{
 					const std::uint64_t next_tick = track.virtual_events[track.virtual_index].tick;
 					if (next_tick != top.tick)
 						heap.replace_top({next_tick, top.index});
 				}
+				else if (!track.page.empty())
+					heap.replace_top({track.page.front().tick, top.index});
 				else
 					heap.pop();
 				return true;
 			}
 
-			auto& track = tracks[top.index];
 			const auto& event = track.page[track.index++];
 			emit(event, top.index, out);
 
@@ -756,12 +738,12 @@ std::uint64_t prepared_midi_event_source::total_duration_us() const
 
 void prepared_midi_event_source::rewind()
 {
-	impl_->restart(0, false);
+	impl_->restart(0);
 }
 
 void prepared_midi_event_source::seek(std::uint64_t target_us)
 {
-	impl_->restart(impl_->clock.to_tick(target_us), true);
+	impl_->restart(target_us);
 }
 
 bool prepared_midi_event_source::next(generated_event& out)

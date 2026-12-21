@@ -26,7 +26,7 @@
  * like) is refused, so callers can fall back to simple_player::simple_run and
  * its repair-tolerant serial parser.
  *
- * seek() positions every track at its latest checkpoint at or before the
+ * seek() positions every track at its latest checkpoint strictly before the
  * target and yields the checkpoint's channel state and held notes at their
  * original ticks, so the player's fast-forward reconstructs the same state it
  * would have from the start of the file.

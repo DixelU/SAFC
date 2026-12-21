@@ -150,6 +150,8 @@ struct single_midi_info_collector
 	tempo_graph tempo_map;
 	polyphony_graph polyphony;
 	notes_per_second_graph notes_per_second;
+	std::uint64_t note_on_count = 0;
+	std::uint64_t complete_note_pairs = 0;
 
 	std::vector<track_data> tracks;
 	std::uint16_t ppq;
@@ -379,11 +381,16 @@ struct single_midi_info_collector
 		tempo_map[last_tick + 1] = tempo_map.rbegin()->second;
 		poly_differences[last_tick + 1] = 0;
 
+		note_on_count = complete_note_pairs = 0;
 		std::int64_t current_poly = 0;
 		for (const auto & cur_pair : poly_differences)
 		{
 			if (stop_requested.load(std::memory_order_relaxed))
 				return;
+			// Only releases matched to an open note on this track, channel and key
+			// reach note_off, including Note On with velocity zero.
+			note_on_count += cur_pair.second.note_on;
+			complete_note_pairs += cur_pair.second.note_off;
 			polyphony[cur_pair.first] = (current_poly += cur_pair.second);
 		}
 

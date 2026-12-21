@@ -16,6 +16,7 @@ add_library(safc_imgui_core STATIC
 	playback_session.cpp
 	video_export_panel.cpp
 	editor_panel.cpp
+	meta_event_editor.cpp
 	analysis_panel.cpp
 	mapping_panel.cpp
 	preferences.cpp
@@ -26,6 +27,7 @@ add_library(safc_imgui_core STATIC
 	../JSON/JSONValue.cpp
 	../app/project_model.cpp
 	../SAFC_InnerModules/midi_editor_tools.cpp
+	../SAFC_InnerModules/safor.cpp
 	../SAFC_InnerModules/compressed_midi_event_source.cpp
 	../SAFC_InnerModules/prepared_midi_event_source.cpp
 	../SAFC_InnerModules/simple_player_video_export.cpp
@@ -53,8 +55,6 @@ set_target_properties(SAFC PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_D
 add_executable(SAFCImGui WIN32 $<TARGET_OBJECTS:safc_imgui_entry>)
 target_link_libraries(SAFCImGui PRIVATE safc_imgui_core)
 
-# No SAFGUIF widget headers, GLUT event loop, or GLUT link dependency are part
-# of the application core. Legacy GUI code is isolated in the optional target.
 if(MSVC)
 	target_compile_options(safc_imgui_core PUBLIC /permissive /EHsc)
 endif()
@@ -115,6 +115,10 @@ if(BUILD_TESTING)
 	add_test(NAME safc-imgui-cli COMMAND safc-imgui-cli-tests
 		"${CMAKE_CURRENT_BINARY_DIR}/cli-regression-output")
 	set_tests_properties(safc-imgui-cli PROPERTIES TIMEOUT 60)
+	add_executable(safc-safor-tests ../tests/safor_tests.cpp)
+	target_link_libraries(safc-safor-tests PRIVATE safc_imgui_core)
+	add_test(NAME safc-safor COMMAND safc-safor-tests "${CMAKE_CURRENT_BINARY_DIR}/safor-test-data")
+	set_tests_properties(safc-safor PROPERTIES TIMEOUT 45)
 	add_executable(safc-imgui-editor-tests ../tests/imgui_editor_regression.cpp)
 	target_link_libraries(safc-imgui-editor-tests PRIVATE safc_imgui_core)
 	add_test(NAME safc-imgui-editor COMMAND safc-imgui-editor-tests)

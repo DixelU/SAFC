@@ -1,5 +1,9 @@
 #define NOMINMAX
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 #include "../SAFC_InnerModules/simple_player_video_export.h"
 #include "../SAFC_InnerModules/playback_event_source.h"
@@ -18,7 +22,13 @@
 #include <utility>
 #include <vector>
 
-#include "../SAFGUIF/textbox.h"
+#include "../SAFC_InnerModules/video_frame_conversion.h"
+#include "../SAFC_InnerModules/video_parameter_sets.h"
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
 
 void throw_alert_warning(std::string&&) {}
 void throw_alert_error(std::string&&) {}
@@ -34,18 +44,6 @@ void check(bool condition, const char* message)
 		std::cerr << "FAIL: " << message << '\n';
 		++failures;
 	}
-}
-
-void test_text_box_layout_isolation()
-{
-	single_text_line_settings shared_style("_", 0.0f, 0.0f, 5.0f, 0xFFFFFFFF);
-	text_box first("first", shared_style, 0.0f, 0.0f, 20.0f, 100.0f,
-		5.0f, 0, 0, 0, _Align::center);
-	text_box second("second", shared_style, 100.0f, 100.0f, 20.0f, 100.0f,
-		5.0f, 0, 0, 0, _Align::center);
-	check(&first.stls != &second.stls && &first.stls != &shared_style &&
-		&second.stls != &shared_style,
-		"text boxes keep independent mutable layout cursors");
 }
 
 void test_visual_storage_has_no_artificial_limit()
@@ -535,12 +533,787 @@ generated_event short_event(std::uint64_t time_us, std::uint8_t status,
 		? generated_event::kind::note_on : generated_event::kind::note_off;
 	return event;
 }
+
+void test_offline_visual_horizon()
+{
+	simple_player player;
+	vector_event_source source(200, {short_event(0, 0x90, 60, 80),
+		short_event(100, 0x80, 60, 0), short_event(200, 0x90, 61, 90)});
+	check(player.begin_offline_visual_render(source), "offline visual source starts");
+	auto& visuals = player.get_visuals();
+	const auto& ring = visuals.ring_for(60);
+	check(player.advance_offline_visual_render_to(-101, 100) && ring.live() == 0,
+		"a negative visual horizon leaves the event at zero pending");
+	check(player.advance_offline_visual_render_to(-100, 100) && ring.live() == 1 &&
+		visuals.queued_events.approximate_size() == 0,
+		"the first visible event goes directly into the offline note ring");
+	check(player.advance_offline_visual_render_to(0, 100) && ring.live() == 1 &&
+		ring.at(ring.tail_seq).end_time_us == 100,
+		"the event at the right edge resolves the held note");
+	player.end_offline_visual_render();
+}
+
+std::array<std::uint8_t, 4> convert_pixel(video_yuv_layout layout,
+	simple_player_video_matrix matrix, bool full_range, std::uint8_t r, std::uint8_t g,
+	std::uint8_t b)
+{
+	// A 2x2 frame of one colour, so every layout yields its single Y, Cb, Cr.
+	std::vector<std::uint8_t> bgra;
+	for (int pixel = 0; pixel < 4; ++pixel)
+		bgra.insert(bgra.end(), {b, g, r, 0xFF});
+	std::vector<std::uint8_t> output(video_yuv_frame_bytes(layout, 2, 2));
+	video_yuv_converter(layout, matrix, full_range, simple_player_video_chroma_filter::box)
+		.convert(bgra.data(), 2, 2, output.data(), 0, 2);
+	const auto word = [&](std::size_t offset)
+	{
+		return static_cast<std::uint16_t>(output[offset] | (output[offset + 1] << 8));
+	};
+	switch (layout)
+	{
+	case video_yuv_layout::nv12: return {output[0], output[4], output[5], 0};
+	case video_yuv_layout::ayuv: return {output[2], output[1], output[0], output[3]};
+	case video_yuv_layout::yuy2: return {output[0], output[1], output[3], 0};
+	default: break;
+	}
+	// Ten-bit layouts report value >> 2, enough for these checks.
+	if (layout == video_yuv_layout::p010)
+		return {static_cast<std::uint8_t>(word(0) >> 8), static_cast<std::uint8_t>(word(8) >> 8),
+			static_cast<std::uint8_t>(word(10) >> 8), 0};
+	if (layout == video_yuv_layout::y210)
+		return {static_cast<std::uint8_t>(word(0) >> 8), static_cast<std::uint8_t>(word(2) >> 8),
+			static_cast<std::uint8_t>(word(6) >> 8), 0};
+	std::uint32_t packed = 0;
+	std::memcpy(&packed, output.data(), 4);
+	return {static_cast<std::uint8_t>(((packed >> 10) & 0x3FF) >> 2),
+		static_cast<std::uint8_t>((packed & 0x3FF) >> 2),
+		static_cast<std::uint8_t>(((packed >> 20) & 0x3FF) >> 2),
+		static_cast<std::uint8_t>(packed >> 30)};
+}
+
+bool near_value(int actual, int expected, int tolerance = 1)
+{
+	return actual >= expected - tolerance && actual <= expected + tolerance;
+}
+
+void test_yuv_conversion()
+{
+	using layout = video_yuv_layout;
+	const auto bt709 = simple_player_video_matrix::bt709;
+	const auto white = convert_pixel(layout::nv12, bt709, false, 255, 255, 255);
+	const auto black = convert_pixel(layout::nv12, bt709, false, 0, 0, 0);
+	check(white[0] == 235 && white[1] == 128 && white[2] == 128 &&
+		black[0] == 16 && black[1] == 128 && black[2] == 128,
+		"limited-range white and black map to 235 and 16 with neutral chroma");
+	const auto full_white = convert_pixel(layout::nv12, bt709, true, 255, 255, 255);
+	const auto full_black = convert_pixel(layout::nv12, bt709, true, 0, 0, 0);
+	check(full_white[0] == 255 && full_black[0] == 0 && full_white[1] == 128,
+		"full-range white and black use the whole code range");
+	// BT.709 red: Y = 16 + 219 * 0.2126, Cb = 128 - 224 * 0.1146, Cr = 240.
+	const auto red = convert_pixel(layout::nv12, bt709, false, 255, 0, 0);
+	check(near_value(red[0], 63) && near_value(red[1], 102) && red[2] == 240,
+		"BT.709 red has the specified luma and chroma");
+	const auto red601 = convert_pixel(layout::nv12, simple_player_video_matrix::bt601,
+		false, 255, 0, 0);
+	check(near_value(red601[0], 81) && near_value(red601[1], 90) && red601[2] == 240,
+		"BT.601 red uses the BT.601 coefficients");
+	const auto colour = convert_pixel(layout::nv12, bt709, false, 32, 160, 240);
+	for (const auto other : {layout::p010, layout::yuy2, layout::y210, layout::ayuv, layout::y410})
+	{
+		const auto value = convert_pixel(other, bt709, false, 32, 160, 240);
+		check(near_value(value[0], colour[0]) && near_value(value[1], colour[1]) &&
+			near_value(value[2], colour[2]),
+			"every YUV layout stores the same colour as NV12");
+	}
+	check(convert_pixel(layout::ayuv, bt709, false, 1, 2, 3)[3] == 0xFF &&
+		convert_pixel(layout::y410, bt709, false, 1, 2, 3)[3] == 3,
+		"packed 4:4:4 layouts are opaque");
+
+	// A 2x2 block of red over black: box averages to half red, nearest keeps
+	// the top-left red, and 4:4:4 keeps black where the frame is black.
+	const std::vector<std::uint8_t> split{0, 0, 255, 255, 0, 0, 255, 255,
+		0, 0, 0, 255, 0, 0, 0, 255};
+	std::vector<std::uint8_t> nv12(video_yuv_frame_bytes(layout::nv12, 2, 2));
+	video_yuv_converter(layout::nv12, bt709, false, simple_player_video_chroma_filter::box)
+		.convert(split.data(), 2, 2, nv12.data(), 0, 2);
+	const auto box_cr = nv12[5];
+	video_yuv_converter(layout::nv12, bt709, false, simple_player_video_chroma_filter::nearest)
+		.convert(split.data(), 2, 2, nv12.data(), 0, 2);
+	check(near_value(box_cr, 184) && nv12[5] == 240 && nv12[0] == nv12[1] && nv12[2] == 16,
+		"4:2:0 chroma filters average or pick the block as documented");
+	std::vector<std::uint8_t> ayuv(video_yuv_frame_bytes(layout::ayuv, 2, 2));
+	video_yuv_converter(layout::ayuv, bt709, false, simple_player_video_chroma_filter::box)
+		.convert(split.data(), 2, 2, ayuv.data(), 0, 2);
+	check(ayuv[0] == 240 && ayuv[8] == 128 && ayuv[10] == 16,
+		"4:4:4 keeps each pixel's own chroma");
+}
+
+// One MP4 box's payload after its type, from the first occurrence of `type`.
+const std::uint8_t* find_box(const std::vector<std::uint8_t>& bytes, const char (&type)[5],
+	std::size_t minimum_payload)
+{
+	for (std::size_t index = 0; index + 4 + minimum_payload <= bytes.size(); ++index)
+		if (std::memcmp(bytes.data() + index, type, 4) == 0)
+			return bytes.data() + index + 4;
+	return nullptr;
+}
+
+// Offset of a top-level MP4 box, or SIZE_MAX.
+std::size_t top_level_box(const std::vector<std::uint8_t>& bytes, const char (&type)[5])
+{
+	std::size_t offset = 0;
+	while (offset + 8 <= bytes.size())
+	{
+		std::uint64_t size = (static_cast<std::uint64_t>(bytes[offset]) << 24) |
+			(bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
+		if (std::memcmp(bytes.data() + offset + 4, type, 4) == 0)
+			return offset;
+		if (size == 1 && offset + 16 <= bytes.size())
+		{
+			size = 0;
+			for (int byte = 0; byte < 8; ++byte)
+				size = (size << 8) | bytes[offset + 8 + byte];
+		}
+		if (size < 8)
+			break;
+		offset += static_cast<std::size_t>(size);
+	}
+	return SIZE_MAX;
+}
+
+// The colour signalling of the first SPS in an MP4's avcC or hvcC box.
+video_signal_description stream_signal(const std::vector<std::uint8_t>& bytes, bool hevc)
+{
+	const auto* end = bytes.data() + bytes.size();
+	if (!hevc)
+	{
+		const auto* avcc = find_box(bytes, "avcC", 8);
+		if (!avcc || (avcc[5] & 0x1F) == 0)
+			return {};
+		const std::size_t length = (static_cast<std::size_t>(avcc[6]) << 8) | avcc[7];
+		return avcc + 8 + length <= end ? read_h264_sps_signal(avcc + 8, length)
+			: video_signal_description{};
+	}
+	const auto* hvcc = find_box(bytes, "hvcC", 23);
+	if (!hvcc)
+		return {};
+	const auto* cursor = hvcc + 22;
+	const unsigned arrays = *cursor++;
+	for (unsigned array = 0; array < arrays && cursor + 3 <= end; ++array)
+	{
+		const unsigned type = cursor[0] & 0x3F;
+		const unsigned count = (static_cast<unsigned>(cursor[1]) << 8) | cursor[2];
+		cursor += 3;
+		for (unsigned unit = 0; unit < count && cursor + 2 <= end; ++unit)
+		{
+			const std::size_t length = (static_cast<std::size_t>(cursor[0]) << 8) | cursor[1];
+			cursor += 2;
+			if (cursor + length > end)
+				return {};
+			if (type == 33)
+				return read_hevc_sps_signal(cursor, length);
+			cursor += length;
+		}
+	}
+	return {};
+}
+
+bool is_asf(const std::vector<std::uint8_t>& bytes)
+{
+	static const std::uint8_t header[] = {0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+		0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C};
+	return bytes.size() > sizeof(header) && std::memcmp(bytes.data(), header, sizeof(header)) == 0;
+}
+
+// Decodes the first frame through Media Foundation's own colour conversion,
+// which reads the matrix and range the encoder signalled.
+bool decoded_pixel(const std::filesystem::path& path, std::uint32_t x, std::uint32_t y,
+	std::array<std::uint8_t, 3>& bgr)
+{
+	using Microsoft::WRL::ComPtr;
+	const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	if (FAILED(MFStartup(MF_VERSION)))
+		return false;
+	bool ok = false;
+	{
+		ComPtr<IMFAttributes> attributes;
+		ComPtr<IMFSourceReader> reader;
+		ComPtr<IMFMediaType> rgb;
+		ComPtr<IMFMediaType> current;
+		if (SUCCEEDED(MFCreateAttributes(attributes.GetAddressOf(), 1)) &&
+			SUCCEEDED(attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE)) &&
+			SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), attributes.Get(), reader.GetAddressOf())) &&
+			SUCCEEDED(MFCreateMediaType(rgb.GetAddressOf())) &&
+			SUCCEEDED(rgb->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) &&
+			SUCCEEDED(rgb->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32)) &&
+			SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgb.Get())) &&
+			SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, current.GetAddressOf())))
+		{
+			UINT32 width = 0, height = 0;
+			MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &width, &height);
+			const auto stride = static_cast<INT32>(MFGetAttributeUINT32(current.Get(),
+				MF_MT_DEFAULT_STRIDE, width * 4));
+			for (int attempt = 0; attempt < 16 && !ok; ++attempt)
+			{
+				DWORD flags = 0;
+				ComPtr<IMFSample> sample;
+				if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+					&flags, nullptr, sample.GetAddressOf())) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+					break;
+				ComPtr<IMFMediaBuffer> buffer;
+				BYTE* data = nullptr;
+				DWORD length = 0;
+				if (!sample || FAILED(sample->ConvertToContiguousBuffer(buffer.GetAddressOf())) ||
+					FAILED(buffer->Lock(&data, nullptr, &length)))
+					continue;
+				// A negative stride stores the bottom row first.
+				const std::size_t row = stride < 0 ? height - 1 - y : y;
+				const std::size_t offset = row * static_cast<std::size_t>(std::abs(stride)) + x * 4;
+				if (x < width && y < height && offset + 3 <= length)
+				{
+					bgr = {data[offset], data[offset + 1], data[offset + 2]};
+					ok = true;
+				}
+				buffer->Unlock();
+			}
+		}
+	}
+	MFShutdown();
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	return ok;
+}
+
+// Decodes the first audio stream to float PCM and counts its frames; also
+// reports whether the file has a video stream. -1 when it cannot be read.
+struct decoded_audio
+{
+	std::int64_t frames = -1;
+	std::uint32_t sample_rate = 0;
+	bool has_video = false;
+	float peak = 0.0f;
+};
+
+decoded_audio decode_audio(const std::filesystem::path& path)
+{
+	using Microsoft::WRL::ComPtr;
+	decoded_audio result;
+	const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	if (FAILED(MFStartup(MF_VERSION)))
+		return result;
+	{
+		ComPtr<IMFSourceReader> reader;
+		ComPtr<IMFMediaType> pcm;
+		ComPtr<IMFMediaType> current;
+		ComPtr<IMFMediaType> video;
+		if (SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, reader.GetAddressOf())) &&
+			SUCCEEDED(MFCreateMediaType(pcm.GetAddressOf())) &&
+			SUCCEEDED(pcm->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio)) &&
+			SUCCEEDED(pcm->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float)) &&
+			SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcm.Get())) &&
+			SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, current.GetAddressOf())))
+		{
+			result.has_video = SUCCEEDED(reader->GetNativeMediaType(
+				MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, video.GetAddressOf()));
+			result.sample_rate = MFGetAttributeUINT32(current.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+			const auto channels = MFGetAttributeUINT32(current.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+			std::int64_t frames = 0;
+			bool ok = channels != 0;
+			while (ok)
+			{
+				DWORD flags = 0;
+				ComPtr<IMFSample> sample;
+				if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr,
+					&flags, nullptr, sample.GetAddressOf())))
+				{
+					ok = false;
+					break;
+				}
+				if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+					break;
+				ComPtr<IMFMediaBuffer> buffer;
+				BYTE* data = nullptr;
+				DWORD length = 0;
+				if (!sample || FAILED(sample->ConvertToContiguousBuffer(buffer.GetAddressOf())) ||
+					FAILED(buffer->Lock(&data, nullptr, &length)))
+					continue;
+				const auto* samples = reinterpret_cast<const float*>(data);
+				for (DWORD index = 0; index < length / sizeof(float); ++index)
+					result.peak = (std::max)(result.peak, std::abs(samples[index]));
+				frames += length / (sizeof(float) * channels);
+				buffer->Unlock();
+			}
+			if (ok)
+				result.frames = frames;
+		}
+	}
+	MFShutdown();
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	return result;
+}
+
+std::uint32_t le32(const std::vector<std::uint8_t>& bytes, std::size_t offset)
+{
+	return offset + 4 > bytes.size() ? 0 : static_cast<std::uint32_t>(bytes[offset]) |
+		static_cast<std::uint32_t>(bytes[offset + 1]) << 8 |
+		static_cast<std::uint32_t>(bytes[offset + 2]) << 16 |
+		static_cast<std::uint32_t>(bytes[offset + 3]) << 24;
+}
+
+std::uint16_t le16(const std::vector<std::uint8_t>& bytes, std::size_t offset)
+{
+	return offset + 2 > bytes.size() ? 0 : static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8);
+}
+
+// Chunk body offset and size in a RIFF WAVE file, or {0, 0}.
+std::pair<std::size_t, std::uint32_t> wav_chunk(const std::vector<std::uint8_t>& bytes, const char (&id)[5])
+{
+	std::size_t cursor = 12;
+	while (cursor + 8 <= bytes.size())
+	{
+		const auto size = le32(bytes, cursor + 4);
+		if (std::memcmp(bytes.data() + cursor, id, 4) == 0)
+			return {cursor + 8, size};
+		cursor += 8 + size + (size & 1U);
+	}
+	return {0, 0};
+}
+
+simple_player_video_result render_codec_case(const std::filesystem::path& output,
+	const simple_player_video_settings& settings, const syncore_preferences& preferences)
+{
+	constexpr std::uint64_t duration_us = 1'000'000;
+	std::vector<generated_event> events{
+		short_event(0, 0x90, 60, 100),
+		short_event(duration_us / 2, 0x80, 60, 0)};
+	vector_event_source audio(duration_us, events);
+	vector_event_source visual(duration_us, events);
+	std::filesystem::remove(output);
+	return render_simple_player_video_events(L"codec.mid", audio, visual, events.size(),
+		output.wstring(), {}, preferences, settings, nullptr, nullptr, nullptr);
+}
+
+void report_case(const char* label, const simple_player_video_result& result)
+{
+	std::cout << label << ": " << (result.ok ? "ok" : result.error) <<
+		(result.video_encoder.empty() ? "" : " [" + result.video_encoder + "]") <<
+		(result.warning.empty() ? "" : " warnings: " + result.warning) << '\n';
+}
+
+void test_audio_only(const std::filesystem::path& directory, const syncore_preferences& preferences,
+	const std::filesystem::path& midi_path)
+{
+	using audio = simple_player_video_audio_codec;
+	struct audio_case
+	{
+		const char* name;
+		audio codec;
+		std::uint32_t bits;
+		std::uint32_t bitrate;
+		bool lossless;
+	};
+	const audio_case cases[] = {
+		{"aac", audio::aac, 16, 192, false},
+		{"alac-24", audio::alac, 24, 192, true},
+		{"flac-16", audio::flac, 16, 192, true},
+		{"flac-24", audio::flac, 24, 192, true},
+		{"wma", audio::wma, 16, 192, false},
+		{"wma-pro", audio::wma_pro, 24, 384, false},
+		{"pcm-16", audio::pcm, 16, 192, true},
+		{"pcm-24", audio::pcm, 24, 192, true},
+		{"pcm-float", audio::pcm, 32, 192, true},
+	};
+	constexpr std::int64_t expected_frames = 48000;
+	for (const auto& entry : cases)
+	{
+		auto settings = test_settings(0, entry.bitrate);
+		settings.audio_only = true;
+		settings.audio_codec = entry.codec;
+		settings.audio_bits = entry.bits;
+		// Video settings the exporter would refuse are ignored without video.
+		settings.width = 0;
+		const auto output = directory /
+			(std::string("audio-only-") + entry.name + std::filesystem::path(
+				simple_player_output_extension(settings)).string());
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case((std::string("Audio only ") + entry.name).c_str(), result);
+		const auto bytes = read_bytes(output);
+		const auto decoded = decode_audio(output);
+		const auto frame_error = decoded.frames - expected_frames;
+		std::cout << "  decoded " << decoded.frames << " frames at " << decoded.sample_rate <<
+			" Hz, peak " << decoded.peak << '\n';
+		// Media Foundation's MP4 writer pads ALAC's last 4096-frame packet
+		// with silence; it has no edit list to trim it.
+		const bool length_ok = entry.codec == audio::alac ? frame_error >= 0 && frame_error < 4096
+			: entry.lossless ? frame_error == 0 : frame_error >= -2048 && frame_error <= 4096;
+		check(result.ok && result.video_frames == 0 && result.video_encoder.empty() &&
+			result.audio_frames == static_cast<std::uint64_t>(expected_frames) &&
+			decoded.frames > 0 && !decoded.has_video && length_ok && decoded.peak > 0.01f &&
+			decoded.sample_rate == 48000 && no_partial_outputs(directory, output),
+			"audio-only output decodes at SYNCore's length without a lead-in or video stream");
+
+		switch (entry.codec)
+		{
+		case audio::aac:
+		case audio::alac:
+			check(contains_atom(bytes, "soun") && !contains_atom(bytes, "vide") &&
+				contains_atom(bytes, entry.codec == audio::aac ? "mp4a" : "alac"),
+				"AAC and ALAC audio-only output is an M4A with one sound track");
+			break;
+		case audio::flac:
+			check(bytes.size() > 4 && std::memcmp(bytes.data(), "fLaC", 4) == 0,
+				"FLAC audio-only output is a native FLAC stream");
+			break;
+		case audio::wma:
+		case audio::wma_pro:
+			check(is_asf(bytes), "WMA audio-only output is an ASF file");
+			break;
+		case audio::pcm:
+		{
+			const auto [format, format_size] = wav_chunk(bytes, "fmt ");
+			const auto [data, data_size] = wav_chunk(bytes, "data");
+			const auto [fact, fact_size] = wav_chunk(bytes, "fact");
+			const auto block = 2U * entry.bits / 8U;
+			const bool header_ok = bytes.size() > 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+				std::memcmp(bytes.data() + 8, "WAVE", 4) == 0 && le32(bytes, 4) == bytes.size() - 8 &&
+				format != 0 && le16(bytes, format) == (entry.bits == 32 ? 3 : 1) &&
+				le16(bytes, format + 2) == 2 && le32(bytes, format + 4) == 48000 &&
+				le16(bytes, format + 12) == block && le16(bytes, format + 14) == entry.bits &&
+				data != 0 && data_size == expected_frames * block && data + data_size == bytes.size() &&
+				(entry.bits != 32 || (fact != 0 && fact_size == 4 && le32(bytes, fact) == expected_frames));
+			check(header_ok, "WAV output has an exact PCM or float header and data size");
+			break;
+		}
+		}
+	}
+
+	{
+		auto settings = test_settings(0);
+		settings.audio_only = true;
+		settings.audio_codec = audio::pcm;
+		settings.audio_bits = 24;
+		settings.tail_seconds = 0.5;
+		const auto output = directory / "audio-only-smf.wav";
+		std::filesystem::remove(output);
+		const auto result = render_simple_player_video(midi_path.wstring(), output.wstring(),
+			{}, preferences, settings, nullptr, nullptr, nullptr);
+		const auto lead_in = static_cast<std::uint64_t>(std::llround(
+			simple_player::default_start_lead_in_us / 1'000'000.0 * 48000));
+		// The SMPTE fixture renders 192000 frames with the video's lead-in.
+		check(result.ok && result.audio_frames == 192000 - lead_in + 24000 &&
+			decode_audio(output).frames == static_cast<std::int64_t>(result.audio_frames),
+			"a standard MIDI file renders to WAV with its tail and without the video lead-in");
+	}
+
+	{
+		const std::vector<std::uint8_t> sentinel{'k', 'e', 'e', 'p'};
+		auto settings = test_settings(0);
+		settings.audio_only = true;
+		const auto output = directory / "audio-only-wrong-extension.mp4";
+		write_bytes(output, sentinel);
+		const auto result = render_simple_player_video(midi_path.wstring(), output.wstring(),
+			{}, preferences, settings, nullptr, nullptr, nullptr);
+		check(!result.ok && result.error.find(".m4a") != std::string::npos &&
+			read_bytes(output) == sentinel,
+			"audio-only AAC refuses a path without the .m4a extension");
+	}
+
+	{
+		auto settings = test_settings(44100);
+		settings.audio_only = true;
+		settings.audio_codec = audio::pcm;
+		check(simple_player_video_settings_problem(settings, preferences).find("SYNCore's sample rate") !=
+			std::string::npos, "WAV output refuses a rate other than SYNCore's");
+		settings.audio_codec = audio::flac;
+		check(simple_player_video_settings_problem(settings, preferences).empty(),
+			"FLAC audio-only output may resample through Media Foundation");
+	}
+}
+
+void test_codecs(const std::filesystem::path& directory, const syncore_preferences& preferences)
+{
+	const auto encoders = simple_player_video_encoders();
+	check(std::any_of(encoders.begin(), encoders.end(), [](const auto& encoder)
+		{
+			return encoder.codec == simple_player_video_codec::h264 && encoder.inputs[0][0];
+		}), "an H.264 encoder that takes NV12 is enumerated");
+	for (const auto& encoder : encoders)
+		std::cout << "Encoder " << simple_player_video_codec_name(encoder.codec) << ": " <<
+			encoder.name << (encoder.hardware ? " (hardware)" : "") <<
+			(encoder.writable ? "" : " (container cannot store it)") << '\n';
+	const auto accepts = [&](simple_player_video_codec codec, simple_player_video_chroma chroma,
+		int depth)
+	{
+		return std::any_of(encoders.begin(), encoders.end(), [&](const auto& encoder)
+		{
+			return encoder.codec == codec && encoder.writable &&
+				encoder.inputs[static_cast<int>(chroma)][depth];
+		});
+	};
+
+	simple_player_video_settings base;
+	base.width = 256;
+	base.height = 144;
+	base.fps = 10;
+	base.tail_seconds = 0.0;
+	base.visible_seconds = 1.0;
+
+	{
+		auto settings = base;
+		settings.rate_control = simple_player_video_rate_control::quality;
+		settings.quality = 80;
+		settings.audio_codec = simple_player_video_audio_codec::alac;
+		settings.audio_bits = 24;
+		settings.audio_sample_rate = 0;
+		settings.gop_size = 30;
+		settings.fast_start = true;
+		const auto output = directory / "h264-quality-alac.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case("H.264 quality + ALAC 24", result);
+		const auto bytes = read_bytes(output);
+		check(result.ok && !result.video_encoder.empty() && contains_atom(bytes, "avc1") &&
+			contains_atom(bytes, "alac"), "H.264 Quality mode muxes with 24-bit ALAC");
+		check(top_level_box(bytes, "moov") < top_level_box(bytes, "mdat"),
+			"fast start writes the MP4 index before the media data");
+	}
+	{
+		auto settings = base;
+		settings.rate_control = simple_player_video_rate_control::constant_qp;
+		settings.qp = 24;
+		settings.qp_p_offset = 2;
+		settings.qp_b_offset = 4;
+		settings.audio_codec = simple_player_video_audio_codec::flac;
+		settings.audio_dither = true;
+		settings.audio_sample_rate = 44100;
+		const auto output = directory / "h264-qp-flac.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case("H.264 constant QP + FLAC 16 resampled", result);
+		const auto bytes = read_bytes(output);
+		check(result.ok && contains_atom(bytes, "avc1") && contains_atom(bytes, "fLaC"),
+			"H.264 constant QP muxes with resampled, dithered FLAC");
+	}
+	{
+		auto settings = base;
+		settings.hardware_encoder = false;
+		settings.rate_control = simple_player_video_rate_control::peak_constrained_vbr;
+		settings.video_bitrate_kbps = 800;
+		settings.peak_bitrate_kbps = 2000;
+		settings.b_frames = 2;
+		settings.quality_vs_speed = 100;
+		settings.cabac = 1;
+		const auto output = directory / "h264-software.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case("H.264 software peak VBR", result);
+		check(result.ok && result.video_encoder.find("software") != std::string::npos &&
+			contains_atom(read_bytes(output), "avc1"),
+			"software-only H.264 uses the Microsoft encoder with B-frames and peak VBR");
+	}
+	{
+		auto settings = base;
+		settings.hardware_encoder = false;
+		settings.rate_control = simple_player_video_rate_control::low_delay_vbr;
+		const auto output = directory / "rejected-setting.mp4";
+		const std::vector<std::uint8_t> sentinel{'k', 'e', 'e', 'p'};
+		write_bytes(output, sentinel);
+		vector_event_source audio(1'000'000, {});
+		vector_event_source visual(1'000'000, {});
+		const auto result = render_simple_player_video_events(L"codec.mid", audio, visual,
+			0, output.wstring(), {}, preferences, settings, nullptr, nullptr, nullptr);
+		report_case("software H.264 low-delay VBR", result);
+		check(!result.ok && result.error.find("rate control mode") != std::string::npos &&
+			read_bytes(output) == sentinel && no_partial_outputs(directory, output),
+			"an encoder-rejected setting is named before rendering and keeps the destination");
+	}
+
+	const struct
+	{
+		const char* label;
+		simple_player_video_chroma chroma;
+		std::uint32_t depth;
+		std::uint8_t chroma_format;
+	} hevc_cases[] = {
+		{"HEVC 4:2:0 10-bit", simple_player_video_chroma::yuv420, 10, 1},
+		{"HEVC 4:2:2 8-bit", simple_player_video_chroma::yuv422, 8, 2},
+		{"HEVC 4:4:4 8-bit", simple_player_video_chroma::yuv444, 8, 3},
+		{"HEVC 4:4:4 10-bit", simple_player_video_chroma::yuv444, 10, 3},
+	};
+	for (const auto& hevc : hevc_cases)
+	{
+		if (!accepts(simple_player_video_codec::hevc, hevc.chroma, hevc.depth > 8))
+		{
+			std::cout << hevc.label << ": no encoder, skipped\n";
+			continue;
+		}
+		auto settings = base;
+		settings.codec = simple_player_video_codec::hevc;
+		settings.chroma = hevc.chroma;
+		settings.bit_depth = hevc.depth;
+		settings.matrix = simple_player_video_matrix::bt601;
+		settings.rate_control = simple_player_video_rate_control::constant_qp;
+		settings.qp = 20;
+		settings.audio_codec = simple_player_video_audio_codec::flac;
+		settings.audio_bits = 24;
+		settings.audio_sample_rate = 0;
+		const auto output = directory / "hevc-case.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case(hevc.label, result);
+		const auto bytes = read_bytes(output);
+		const auto* hvcc = find_box(bytes, "hvcC", 18);
+		check(result.ok && hvcc && (hvcc[16] & 3) == hevc.chroma_format &&
+			(hvcc[17] & 7) + 8 == hevc.depth,
+			"HEVC stores the requested chroma format and bit depth");
+		const auto signal = stream_signal(bytes, true);
+		check(signal.parsed && !signal.full_range && signal.colour_description_present &&
+			(signal.matrix == 5 || signal.matrix == 6),
+			"HEVC signals limited range and the BT.601 matrix it was given");
+	}
+	if (accepts(simple_player_video_codec::hevc, simple_player_video_chroma::yuv420, 0))
+	{
+		// Encoders that cannot mark full range are refused before rendering.
+		auto settings = base;
+		settings.codec = simple_player_video_codec::hevc;
+		settings.full_range = true;
+		const auto output = directory / "hevc-full-range.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case("HEVC full range", result);
+		const auto signal = stream_signal(read_bytes(output), true);
+		check(result.ok ? signal.parsed && signal.signal_type_present && signal.full_range
+			: result.error.find("marks the video as limited range") != std::string::npos &&
+				no_partial_outputs(directory, output),
+			"HEVC full range is either signalled or refused before rendering");
+	}
+
+	if (std::any_of(encoders.begin(), encoders.end(), [](const auto& encoder)
+		{
+			return encoder.codec == simple_player_video_codec::av1;
+		}))
+	{
+		auto settings = base;
+		settings.width = 1280;
+		settings.height = 720;
+		settings.codec = simple_player_video_codec::av1;
+		settings.bit_depth = 10;
+		settings.rate_control = simple_player_video_rate_control::quality;
+		const auto output = directory / "av1.mp4";
+		const std::vector<std::uint8_t> sentinel{'k', 'e', 'e', 'p'};
+		write_bytes(output, sentinel);
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case("AV1 10-bit", result);
+		if (accepts(simple_player_video_codec::av1, simple_player_video_chroma::yuv420, 1))
+			check(result.ok && contains_atom(read_bytes(output), "av01"),
+				"AV1 renders where the MP4 writer can store it");
+		else
+			check(!result.ok && result.error.find("cannot store AV1") != std::string::npos &&
+				no_partial_outputs(directory, output),
+				"AV1 without MP4 support fails before rendering and leaves no partial file");
+	}
+
+	const struct
+	{
+		const char* label;
+		simple_player_video_codec codec;
+		simple_player_video_audio_codec audio;
+		std::uint32_t bits;
+	} asf_cases[] = {
+		{"WMV 9 + WMA", simple_player_video_codec::wmv9, simple_player_video_audio_codec::wma, 16},
+		{"VC-1 + WMA Pro 24", simple_player_video_codec::vc1, simple_player_video_audio_codec::wma_pro, 24},
+		{"WMV 9 + PCM float", simple_player_video_codec::wmv9, simple_player_video_audio_codec::pcm, 32},
+	};
+	for (const auto& asf : asf_cases)
+	{
+		if (!accepts(asf.codec, simple_player_video_chroma::yuv420, 0))
+		{
+			std::cout << asf.label << ": no encoder, skipped\n";
+			continue;
+		}
+		auto settings = base;
+		settings.codec = asf.codec;
+		settings.audio_codec = asf.audio;
+		settings.audio_bits = asf.bits;
+		settings.audio_bitrate_kbps = 128;
+		settings.rate_control = simple_player_video_rate_control::quality;
+		const auto output = directory / "asf-case.wmv";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case(asf.label, result);
+		check(result.ok && is_asf(read_bytes(output)), "WMV codecs write an ASF file");
+	}
+
+	{
+		// 1080p converts in parallel row bands; the second pixel lies in a
+		// late band, above the keyboard.
+		auto settings = base;
+		settings.width = 1920;
+		settings.height = 1080;
+		settings.fps = 2;
+		settings.background_rgb = 0x20A0F0;
+		settings.rate_control = simple_player_video_rate_control::constant_qp;
+		settings.qp = 12;
+		const auto output = directory / "colour.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		for (const std::uint32_t y : {8U, 860U})
+		{
+			std::array<std::uint8_t, 3> bgr{};
+			const bool decoded = result.ok && decoded_pixel(output, 8, y, bgr);
+			std::cout << "Background at row " << y << " decodes as " << int(bgr[2]) << ',' <<
+				int(bgr[1]) << ',' << int(bgr[0]) << '\n';
+			check(decoded && near_value(bgr[2], 0x20, 6) && near_value(bgr[1], 0xA0, 6) &&
+				near_value(bgr[0], 0xF0, 6),
+				"the background colour survives BT.709 limited-range H.264 in every row band");
+		}
+		const auto signal = stream_signal(read_bytes(output), false);
+		check(signal.parsed && !signal.full_range,
+			"limited-range H.264 is not marked full range");
+	}
+	for (const bool hardware : {true, false})
+	{
+		// Media Foundation's decoder ignores the full-range flag, so the
+		// stream's own signalling is what the check reads.
+		auto settings = base;
+		settings.hardware_encoder = hardware;
+		settings.full_range = true;
+		const auto output = directory / "full-range.mp4";
+		const auto result = render_codec_case(output, settings, preferences);
+		report_case(hardware ? "H.264 full range" : "software H.264 full range", result);
+		const auto signal = stream_signal(read_bytes(output), false);
+		check(result.ok ? signal.parsed && signal.signal_type_present && signal.full_range
+			: result.error.find("marks the video as limited range") != std::string::npos,
+			"H.264 full range is either signalled or refused before rendering");
+	}
+
+	{
+		auto settings = test_settings();
+		settings.codec = simple_player_video_codec::wmv9;
+		settings.audio_codec = simple_player_video_audio_codec::wma;
+		settings.audio_bitrate_kbps = 128;
+		check(simple_player_video_settings_problem(settings, preferences).empty(),
+			"WMV with WMA is a valid combination");
+		const auto output = directory / "wrong-extension.mp4";
+		vector_event_source audio(1'000'000, {});
+		vector_event_source visual(1'000'000, {});
+		const auto result = render_simple_player_video_events(L"codec.mid", audio, visual,
+			0, output.wstring(), {}, preferences, settings, nullptr, nullptr, nullptr);
+		check(!result.ok && result.error.find(".wmv") != std::string::npos,
+			"WMV codecs require the .wmv extension");
+		settings.audio_codec = simple_player_video_audio_codec::aac;
+		check(simple_player_video_settings_problem(settings, preferences).find("WMV video carries") == 0,
+			"AAC is rejected in WMV");
+		settings = test_settings();
+		settings.chroma = simple_player_video_chroma::yuv444;
+		check(simple_player_video_settings_problem(settings, preferences).find("Only HEVC") == 0,
+			"H.264 4:4:4 is rejected");
+		settings = test_settings();
+		settings.cabac = 1;
+		settings.h264_profile = simple_player_video_h264_profile::baseline;
+		check(simple_player_video_settings_problem(settings, preferences).find("CABAC") == 0,
+			"CABAC with the Baseline profile is rejected");
+	}
+}
 }
 
 int main(int argc, char** argv)
 {
-	test_text_box_layout_isolation();
 	test_visual_storage_has_no_artificial_limit();
+	test_offline_visual_horizon();
 	test_held_notes_do_not_block_reclamation();
 	test_player_slider_seek_restart();
 	test_stop_interrupts_distant_event_wait();
@@ -752,6 +1525,10 @@ int main(int argc, char** argv)
 			!read_bytes(output).empty(),
 			"prepared-event export enforces and reports the configured cohort ceiling");
 	}
+
+	test_yuv_conversion();
+	test_audio_only(directory, preferences, midi_path);
+	test_codecs(directory, preferences);
 
 	if (failures != 0)
 	{

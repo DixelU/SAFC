@@ -146,6 +146,64 @@ void pending_stop_checks(const fs::path& directory)
     }
 }
 
+void indexed_seek_checks(const fs::path& directory)
+{
+    bytes file{'M','T','h','d', 0,0,0,6, 0,1, 0,3, 0,96};
+    auto append_track = [&](const bytes& track)
+    {
+        file.insert(file.end(), {'M','T','r','k'});
+        for (int shift : {24, 16, 8, 0})
+            file.push_back(static_cast<unsigned char>(track.size() >> shift));
+        file.insert(file.end(), track.begin(), track.end());
+    };
+    // One checkpoint before the target, another inside its zero-delta chord.
+    // The first track also has the redundant EOT found in some dense files.
+    bytes first{24,0x90,60,80, 24,0xB0,7,90};
+    for (int i = 0; i < 65536; ++i)
+        first.insert(first.end(), {0,0xA0,60,5});
+    first.insert(first.end(), {48,0x80,60,0, 0,0xFF,0x2F,0, 0,0xFF,0x2F,0});
+    append_track(first);
+    append_track({12,0x91,61,70, 0,0x91,61,95, 0,0x81,61,0, 36,0xB0,7,85,
+        48,0x81,61,0, 0,0xFF,0x2F,0});
+    bytes chord;
+    for (int i = 0; i < 32768; ++i)
+        chord.insert(chord.end(), {0,0x92,62,75, 0,0x82,62,0});
+    chord[0] = 96;
+    chord.insert(chord.end(), {0,0xFF,0x2F,0});
+    append_track(chord);
+
+    const auto path = directory / "indexed-seek.mid";
+    write_bytes(path, file);
+    simple_player player;
+    player.init(false);
+    require(player.open(path.wstring()), "Open indexed seek fixture");
+    const auto& index = player.get_info().checkpoints;
+    require(index.size() == 3 && !index[0].empty() && index[0].front().tick == 48 &&
+        !index[2].empty() && index[2].front().tick == 96, "Checkpoints straddle the seek boundary");
+    auto& state = const_cast<simple_player::playback_state&>(player.get_state());
+    state.reset();
+    player.parser_thread_func(500000);
+    auto expect = [&](std::uint32_t message)
+    {
+        const auto run = state.send_buffer.front();
+        require(!run.events.empty() && run.stamp.time_us == 500000 && run.events.front() == message,
+            "Seek restores controllers in file order, held notes in attack order, then the whole chord");
+        state.send_buffer.pop(1);
+    };
+    expect(0x5A07B0);
+    expect(0x5507B0);
+    expect(0x463D91);
+    expect(0x503C90);
+    expect(0x003C80);
+    expect(0x003D81);
+    for (int i = 0; i < 32768; ++i)
+    {
+        expect(0x4B3E92);
+        expect(0x003E82);
+    }
+    require(state.send_buffer.front().events.empty(), "No duplicate events after the chord");
+}
+
 void sender_clock_checks()
 {
     simple_player player;
@@ -159,8 +217,8 @@ void sender_clock_checks()
     const auto started = state.start_time;
     state.playing = true;
     state.parser_done = true;
-    for (unsigned i = 0; i < 10000; ++i) state.send_buffer.push({0, 0x643c90, 0});
-    state.send_buffer.push({500000, 0x003c80, 480});
+    for (unsigned i = 0; i < 10000; ++i) state.send_buffer.push({0, 0}, 0x643c90);
+    state.send_buffer.push({500000, 480}, 0x003c80);
     std::atomic<bool> finished = false;
     std::chrono::steady_clock::time_point finished_at;
     std::thread sender([&] {
@@ -487,6 +545,7 @@ int wmain(int argc, wchar_t** argv)
             return 0;
         }
         pending_stop_checks(directory);
+        indexed_seek_checks(directory);
         sender_clock_checks();
         editor_snapshot_checks(directory);
         cancellation_checks(directory);

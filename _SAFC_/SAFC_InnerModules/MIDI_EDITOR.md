@@ -110,6 +110,11 @@ struct piano_note {
 - Duplicate storage (editor notes + mmap)
 - Four bytes per loaded note for the dense ID-to-base-index table
 - Saving/playback materializes the logical base-plus-overlay note sequence
+- The overlay grows with the number of distinct notes edited in a session, so
+  query cost rises after editing a large part of the score. **Compact history**
+  in the editor toolbar merges the overlay into a fresh sorted base, rebuilds
+  query indexes, drops the overlay hash tables and clears undo/redo history to
+  release its memory. Note ids, selection and the modified flag are preserved.
 
 ### 3. Functor-Based Edit System
 

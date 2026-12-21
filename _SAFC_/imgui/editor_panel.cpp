@@ -2,12 +2,14 @@
 #include <Windows.h>
 
 #include "editor_panel.h"
+#include "meta_event_editor.h"
 #include "folded_theme.h"
 #include "widgets.h"
 #include "playback_session.h"
 #include "../SAFC_InnerModules/midi_editor.h"
 
 #include <imgui_internal.h>
+#include <imgui_stdlib.h>
 
 #include <algorithm>
 #include <array>
@@ -243,7 +245,8 @@ struct editor_panel::impl
 	double tempo_point = 120.;
 	tick tempo_tick = 0;
 	float scale_percent = 100.f;
-	std::array<char, 256> track_name{};
+	meta_event_editor meta_editor;
+	std::string track_name, original_track_name;
 	int named_track = -1;
 	int audition_key = -1, audition_channel = 0;
 
@@ -276,11 +279,42 @@ struct editor_panel::impl
 	std::vector<note> scrub_held;
 	std::int64_t delta_tick = 0;
 	int delta_key = 0;
+	tick gesture_earliest = 0;
+	int gesture_lowest = 0, gesture_highest = 0;
 	tick gesture_length = 0, stretch_begin = 0, stretch_end = 1;
 	double stretch_factor = 1.;
 	midi_editor::select_mode selection_mode = midi_editor::select_mode::add;
 	std::vector<note> gesture_notes;
 	std::vector<midi_editor::display_note> display_notes;
+	// The visible note snapshot is reused while the view, notes, selection and
+	// filters are unchanged; selection drags and other idle frames skip the scan.
+	const midi_editor* display_cache_document = nullptr;
+	std::uint64_t display_cache_generation = 0, display_cache_selection = 0;
+	tick display_cache_start = 0, display_cache_duration = 0;
+	int display_cache_low = -1, display_cache_high = -1;
+	std::uint16_t display_cache_track = midi_editor::all_tracks;
+	int display_cache_active = -1;
+	bool display_cache_valid = false;
+	bool note_batch_valid = false, ghost_batch_valid = false, velocity_columns_valid = false;
+	ImVec2 batch_roll_min{}, batch_roll_max{}, batch_lane_min{}, batch_lane_max{};
+	int batch_low = -1, batch_high = -1;
+	struct note_quad
+	{
+		int x0, y0, x1, y1;
+		ImU32 color;
+		ImU32 border;
+		std::uint32_t repeats = 1;
+	};
+	std::vector<note_quad> note_batch, ghost_batch, preview_batch;
+	struct velocity_column
+	{
+		float y = 0.f;
+		ImU32 color = 0;
+		bool used = false;
+		bool selected = false;
+		bool held = false;
+	};
+	std::vector<velocity_column> velocity_columns;
 	std::unordered_set<midi_editor::note_id_type> erased_notes;
 	// Whether the previous erase stroke crossed no note; gates the ghost double-click.
 	bool last_erase_was_empty = false;
@@ -307,6 +341,9 @@ struct editor_panel::impl
 
 	tool_kind tool = tool_kind::none;
 	bool tool_open = false, preview_dirty = false;
+	// Enter in the tool or editor window accepts once the preview catches up with
+	// the settings, so the same tool can be reapplied without reaching for Accept.
+	bool accept_pending = false, editor_focused = false;
 	int divisions = 4, trash_every = 4, lfo_shape = 0;
 	float time_multiplier = 1.f, gap = 0.f, period = 1.f, distortion = .5f;
 	bool absolute_pattern = false, horizontal = true, vertical = false, preserve_starts = false;
@@ -373,6 +410,7 @@ struct editor_panel::impl
 		if (loaded_document)
 		{
 			document = std::move(loaded_document);
+			meta_editor = {};
 			named_track = -1;
 			draw_channel = -1;
 			draw_length = 0;
@@ -734,10 +772,8 @@ struct editor_panel::impl
 		std::size_t started = 0;
 		for (const auto& value : document->get_notes_in_range(
 				 low, high == std::numeric_limits<tick>::max() ? high : high + 1, std::uint8_t(view.low),
-				 std::uint8_t(view.high)))
+				 std::uint8_t(view.high), track_filter))
 		{
-			if (track_filter != midi_editor::all_tracks && value.track_index != track_filter)
-				continue;
 			const bool crossed = initial ? value.start_tick <= current && current < value.end_tick
 				: current >= previous		 ? value.start_tick > previous && value.start_tick <= current
 											 : value.start_tick >= current && value.start_tick < previous;
@@ -869,6 +905,7 @@ struct editor_panel::impl
 		tool = value;
 		tool_open = true;
 		preview_dirty = true;
+		accept_pending = false;
 
 		if (tool == tool_kind::lfo)
 		{
@@ -919,8 +956,20 @@ struct editor_panel::impl
 			default:
 				break;
 			}
-			completed_status = "Preview ready. Accept commits one undo step; Cancel restores the document.";
+			completed_status =
+				"Preview ready. Enter or Accept commits one undo step; Esc or Cancel restores the document.";
 		});
+	}
+
+	bool tool_acceptable() const { return !(tool == tool_kind::lfo && lane == lane_kind::tempo); }
+
+	void accept_tool()
+	{
+		document->accept_tool_preview();
+		tool = tool_kind::none;
+		tool_open = false;
+		accept_pending = false;
+		status = "Tool accepted as one undo step.";
 	}
 
 	void draw_tool()
@@ -931,6 +980,7 @@ struct editor_panel::impl
 		{
 			document->cancel_tool_preview();
 			tool = tool_kind::none;
+			accept_pending = false;
 			status = "Preview cancelled.";
 			return;
 		}
@@ -945,7 +995,25 @@ struct editor_panel::impl
 
 		if (begin_folded_window(title, &open))
 		{
-			ImGui::TextWrapped("Preview affects selected notes, or the active track when nothing is selected.");
+			// Enter accepts and Esc cancels while this window or the editor has focus.
+			// Owning the keys keeps keyboard navigation from also toggling a checkbox or
+			// opening a slider's text field; a text field or popup keeps its own keys.
+			const auto& io = ImGui::GetIO();
+			const bool keys = (editor_focused || ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) &&
+				!io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
+			if (keys)
+			{
+				const auto owner = ImGui::GetID("##tool-keys");
+				for (const auto key : {ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Escape})
+					ImGui::SetKeyOwner(key, owner);
+				if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
+					accept_pending = tool_acceptable();
+				else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+					open = false;
+			}
+
+			ImGui::TextWrapped("Preview affects selected notes, or the active track when nothing is selected. "
+							   "Enter accepts; Esc cancels.");
 			ImGui::Separator();
 			ImGui::BeginDisabled(busy);
 			bool changed = false;
@@ -990,14 +1058,9 @@ struct editor_panel::impl
 			if (changed)
 				preview_dirty = true;
 			ImGui::Separator();
-			ImGui::BeginDisabled(preview_dirty || (tool == tool_kind::lfo && lane == lane_kind::tempo));
+			ImGui::BeginDisabled(preview_dirty || !tool_acceptable());
 			if (ImGui::Button("Accept", ImVec2(scaled(100.f), 0)))
-			{
-				document->accept_tool_preview();
-				tool = tool_kind::none;
-				tool_open = false;
-				status = "Tool accepted as one undo step.";
-			}
+				accept_tool();
 			ImGui::EndDisabled();
 			ImGui::SameLine();
 
@@ -1011,6 +1074,16 @@ struct editor_panel::impl
 
 		if (tool != tool_kind::none)
 			tool_open = open;
+		if (!tool_open)
+			accept_pending = false;
+		// A pending Enter waits for the preview of the current settings to finish.
+		else if (accept_pending && !busy && !preview_dirty)
+		{
+			if (tool_acceptable())
+				accept_tool();
+			else
+				accept_pending = false;
+		}
 		// Wait until a slider or field is released so dragging does not restart
 		// the preview job, and the editor's progress screen, on every step.
 		if (preview_dirty && tool_open && !busy && !ImGui::IsAnyItemActive())
@@ -1023,8 +1096,8 @@ struct editor_panel::impl
 		// Esc that has just closed a combo or popup must not also drop the selection.
 		const bool popup_closed = popup_was_open;
 		popup_was_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
-		if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || io.WantTextInput ||
-			ImGui::IsAnyItemActive() || blocking())
+		if (ImGui::IsPopupOpen("Meta events") || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+			io.WantTextInput || ImGui::IsAnyItemActive() || blocking())
 			return;
 
 		if (ImGui::IsKeyPressed(ImGuiKey_Escape))
@@ -1149,6 +1222,16 @@ struct editor_panel::impl
 		if (ImGui::Button("From view"))
 			play(true);
 
+		ImGui::SameLine();
+		ImGui::BeginDisabled(!loaded || busy || !document->get_track_count());
+		if (ImGui::Button("Meta events..."))
+		{
+			finish_gesture(false);
+			meta_editor.open(*document);
+		}
+		help_tip("List, add, edit or delete MIDI meta events by track and tick.");
+		ImGui::EndDisabled();
+
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 
@@ -1176,6 +1259,23 @@ struct editor_panel::impl
 			document->redo();
 
 		ImGui::EndDisabled();
+		ImGui::SameLine();
+		const auto history = document->get_history_stats();
+		const bool compactable = history.edited_notes || history.suppressed_notes || history.undo_steps ||
+			history.redo_steps;
+		ImGui::BeginDisabled(!compactable);
+		if (ImGui::Button("Compact history"))
+		{
+			const auto result = document->compact_history();
+			status = "History compacted: " + std::to_string(result.merged_notes) + " edits folded; " +
+				std::to_string(result.discarded_undo_steps + result.discarded_redo_steps) + " undo steps cleared.";
+		}
+		ImGui::EndDisabled();
+		ImGui::SetItemTooltip(
+			"Compact history: merge session edits into the score and clear Undo/Redo. Keeps notes and selection, "
+			"releases history memory and restores query speed; cannot be undone.\n"
+			"Session edits: %zu | Suppressed: %zu | Undo: %zu | Redo: %zu",
+			history.edited_notes, history.suppressed_notes, history.undo_steps, history.redo_steps);
 		ImGui::SameLine();
 		if (ImGui::Button("Copy"))
 			copy_selection(false);
@@ -1300,26 +1400,19 @@ struct editor_panel::impl
 
 		ImGui::EndChild();
 
-		if (named_track != document->get_active_track())
+		const auto current = document->get_active_track();
+		const auto found = document->get_tracks().find(current);
+		if (named_track != current || (found != document->get_tracks().end() && original_track_name != found->second.name))
 		{
-			named_track = document->get_active_track();
-			track_name.fill(0);
-			const auto found = document->get_tracks().find(std::uint8_t(named_track));
-			if (found != document->get_tracks().end())
-				std::copy_n(found->second.name.data(), std::min(found->second.name.size(), track_name.size() - 1),
-					track_name.data());
+			named_track = current;
+			original_track_name = found == document->get_tracks().end() ? std::string{} : found->second.name;
+			track_name = original_track_name;
 		}
 
 		ImGui::SetNextItemWidth(-1);
-		const bool entered = ImGui::InputText(
-			"##Track name", track_name.data(), track_name.size(), ImGuiInputTextFlags_EnterReturnsTrue);
-		if (entered || ImGui::IsItemDeactivatedAfterEdit())
-		{
-			// Leaving the field also renames; Escape restores the old text, which is skipped here.
-			const auto found = document->get_tracks().find(std::uint16_t(named_track));
-			if (found == document->get_tracks().end() || found->second.name != track_name.data())
-				document->set_track_name(document->get_active_track(), track_name.data());
-		}
+		const bool entered = ImGui::InputText("##Track name", &track_name, ImGuiInputTextFlags_EnterReturnsTrue);
+		if ((entered || ImGui::IsItemDeactivatedAfterEdit()) && original_track_name != track_name)
+			document->set_track_name(current, track_name);
 
 		help_tip("Track name; press Enter or leave the field to save the name into the MIDI.");
 
@@ -1378,12 +1471,12 @@ struct editor_panel::impl
 		const bool selected_only = document->has_selection();
 		const tick view_start = document->get_view_start_tick();
 
-		for (const auto& value : document->get_notes_in_range(begin, end + 1))
+		for (const auto& value :
+			document->get_notes_in_range(begin, end + 1, 0, 127, document->get_active_track()))
 		{
 			// A note held from before the view is painted where its stem is drawn: at the left edge.
 			const tick position = std::max(value.start_tick, view_start);
-			if (value.track_index != document->get_active_track() || position < begin || position > end ||
-				(selected_only && !document->is_note_selected(value.id)))
+			if (position < begin || position > end || (selected_only && !document->is_note_selected(value.id)))
 				continue;
 
 			const double fraction =
@@ -1418,6 +1511,7 @@ struct editor_panel::impl
 		float key_height, width;
 		bool tempo_lane;
 		double tempo_low, tempo_high, maximum_value;
+		double x_scale = 0., tick_scale = 0.;
 
 		explicit canvas_view(impl& panel)
 			: start(panel.document->get_view_start_tick()), duration(panel.document->get_view_duration_ticks()),
@@ -1434,16 +1528,18 @@ struct editor_panel::impl
 			lane_maximum = {origin.x + size.x, origin.y + size.y};
 			key_height = (roll_max.y - roll_min.y) / float(keys);
 			width = roll_max.x - roll_min.x;
+			x_scale = duration ? double(width) / double(duration) : 0.;
+			tick_scale = width > 0.f ? double(duration) / double(width) : 0.;
 		}
 
 		float x_at(double position) const
 		{
-			return roll_min.x + float((position - double(start)) / double(duration)) * width;
+			return roll_min.x + float((position - double(start)) * x_scale);
 		}
 		float y_at(int key) const { return roll_min.y + float(high - key) * key_height; }
 		tick tick_at(float x) const
 		{
-			return tick(std::max(0., double(start) + double(x - roll_min.x) / width * double(duration)));
+			return tick(std::max(0., double(start) + double(x - roll_min.x) * tick_scale));
 		}
 		int key_at(float y) const
 		{
@@ -1515,11 +1611,8 @@ struct editor_panel::impl
 		const auto [low, high] = segment_key_range(view, first, last);
 		const auto active_track = document->get_active_track();
 		for (const auto& value : document->get_notes_in_range(
-			begin, end, std::uint8_t(low), std::uint8_t(high)))
+			begin, end, std::uint8_t(low), std::uint8_t(high), active_track))
 		{
-			if (value.track_index != active_track)
-				continue;
-
 			const float x0 = view.x_at(double(value.start_tick));
 			const float x1 = std::max(x0 + 2.f, view.x_at(double(value.end_tick)));
 			// The whole key row counts, as for a click: the drawn note is inset by
@@ -1544,11 +1637,8 @@ struct editor_panel::impl
 		const double delta_y = double(last.y - first.y);
 		const auto active_track = document->get_active_track();
 		for (const auto& value : document->get_notes_in_range(
-			begin, end, std::uint8_t(low), std::uint8_t(high)))
+			begin, end, std::uint8_t(low), std::uint8_t(high), active_track))
 		{
-			if (value.track_index != active_track)
-				continue;
-
 			const double center_y = double(view.y_at(value.key) + view.key_height * .5f);
 			const double ratio = (center_y - double(first.y)) / delta_y;
 			if (ratio < 0. || ratio > 1.)
@@ -1685,53 +1775,302 @@ struct editor_panel::impl
 				draw->AddRect(a, b, preview ? IM_COL32_WHITE : IM_COL32(5, 17, 28, 155), 1.f);
 		};
 
+		// Dense views collapse notes that land on the same pixel rectangle: on a
+		// large score hundreds of notes overlap every pixel, and drawing each one
+		// as a rounded path only burns CPU and vertex memory for invisible overdraw.
+		const bool dense_view = display_notes.size() >= 16384;
+		auto same_batch_geometry = [&]()
+		{
+			return batch_roll_min.x == view.roll_min.x && batch_roll_min.y == view.roll_min.y &&
+				batch_roll_max.x == view.roll_max.x && batch_roll_max.y == view.roll_max.y &&
+				batch_low == view.low && batch_high == view.high;
+		};
+		auto store_batch_geometry = [&]()
+		{
+			if (batch_roll_min.x != view.roll_min.x || batch_roll_min.y != view.roll_min.y ||
+				batch_roll_max.x != view.roll_max.x || batch_roll_max.y != view.roll_max.y ||
+				batch_low != view.low || batch_high != view.high)
+			{
+				note_batch_valid = false;
+				ghost_batch_valid = false;
+			}
+			batch_roll_min = view.roll_min;
+			batch_roll_max = view.roll_max;
+			batch_low = view.low;
+			batch_high = view.high;
+		};
 		if (ghosts)
+		{
+			if (dense_view)
+			{
+				if (!ghost_batch_valid || !same_batch_geometry())
+				{
+					const auto active = document->get_active_track();
+					std::array<int, midi_key_count> row_y0, row_y1;
+					for (int key = view.low; key <= view.high; ++key)
+					{
+						const float y = view.y_at(key);
+						row_y0[key] = int(std::floor(y + .5f));
+						row_y1[key] = std::max(row_y0[key] + 2,
+							int(std::ceil(y + std::max(2.f, view.key_height - .5f))));
+					}
+					const bool dedup_rows = view.key_height >= 1.f;
+					std::array<int, midi_key_count> last_x0, last_x1, last_slot;
+					last_slot.fill(-1);
+					ghost_batch.clear();
+					const double x_scale = view.x_scale;
+					const double view_start = double(view.start);
+					const float roll_left = view.roll_min.x - 2.f, roll_right = view.roll_max.x + 2.f;
+					const bool bordered = view.key_height >= 5;
+					const ImU32 border_color = IM_COL32(5, 17, 28, 155);
+					for (const auto& [value, selected] : display_notes)
+					{
+						if (value.track_index == active || value.key < view.low || value.key > view.high)
+							continue;
+
+						const float raw_x0 = view.roll_min.x + float((double(value.start_tick) - view_start) * x_scale);
+						const float raw_x1 = std::max(
+							raw_x0 + 2.f, view.roll_min.x + float((double(value.end_tick) - view_start) * x_scale));
+						const float left = std::clamp(raw_x0, roll_left, roll_right);
+						const float right = std::clamp(raw_x1, roll_left, roll_right);
+						const int x0 = int(std::floor(left));
+						const int x1 = std::max(x0 + 2, int(std::ceil(right)));
+						const int key = value.key;
+						const ImU32 border = bordered && raw_x1 - raw_x0 >= 5.f ? border_color : 0;
+						if (dedup_rows && last_slot[key] >= 0 && last_x0[key] == x0 && last_x1[key] == x1)
+						{
+							auto& slot = ghost_batch[std::size_t(last_slot[key])];
+							++slot.repeats;
+							slot.border = border;
+							continue;
+						}
+						last_x0[key] = x0;
+						last_x1[key] = x1;
+						last_slot[key] = int(ghost_batch.size());
+						ghost_batch.push_back({x0, row_y0[key], x1, row_y1[key], IM_COL32(117, 136, 151, 110), border, 1});
+					}
+					for (auto& quad : ghost_batch)
+					{
+						if (quad.repeats <= 1)
+							continue;
+						const auto compound = [](double base, std::uint32_t repeats)
+						{
+							return std::uint32_t(std::lround(
+								255. * (1. - std::pow(1. - base, double(repeats)))));
+						};
+						quad.color = IM_COL32(117, 136, 151, compound(110. / 255., quad.repeats));
+						if (quad.border)
+							quad.border = IM_COL32(5, 17, 28, compound(155. / 255., quad.repeats));
+					}
+					store_batch_geometry();
+					ghost_batch_valid = true;
+				}
+				for (const auto& quad : ghost_batch)
+				{
+					const ImVec2 a(float(quad.x0), float(quad.y0));
+					const ImVec2 b(float(quad.x1), float(quad.y1));
+					draw->AddRectFilled(a, b, quad.color);
+					if (quad.border)
+						draw->AddRect(a, b, quad.border);
+				}
+			}
+			else
+			{
+				for (const auto& [value, selected] : display_notes)
+				{
+					if (value.track_index == document->get_active_track() || value.key < view.low || value.key > view.high)
+						continue;
+
+					render_note(value, selected, true, false);
+				}
+			}
+		}
+		if (dense_view)
+		{
+			const bool same_geometry = same_batch_geometry();
+			const bool cacheable = gesture != gesture_kind::erase;
+			if (!cacheable || !note_batch_valid || !same_geometry)
+			{
+				const auto active = document->get_active_track();
+				std::array<ImU32, 32> active_colors{};
+				for (int channel = 0; channel < 16; ++channel)
+				{
+					active_colors[channel] = note_color(active, channel, false);
+					active_colors[16 + channel] = note_color(active, channel, true);
+				}
+				std::array<int, midi_key_count> row_y0, row_y1;
+				for (int key = view.low; key <= view.high; ++key)
+				{
+					const float y = view.y_at(key);
+					row_y0[key] = int(std::floor(y + .5f));
+					row_y1[key] = std::max(row_y0[key] + 2,
+						int(std::ceil(y + std::max(2.f, view.key_height - .5f))));
+				}
+				const bool dedup_rows = view.key_height >= 1.f;
+				std::array<int, midi_key_count> last_x0, last_x1, last_slot;
+				last_slot.fill(-1);
+				note_batch.clear();
+				const double x_scale = view.x_scale;
+				const double view_start = double(view.start);
+				const float roll_left = view.roll_min.x - 2.f, roll_right = view.roll_max.x + 2.f;
+				const bool bordered = view.key_height >= 5;
+				const ImU32 border_color = IM_COL32(5, 17, 28, 155);
+				for (const auto& [value, selected] : display_notes)
+				{
+					if (value.track_index != active || value.key < view.low || value.key > view.high)
+						continue;
+					if (gesture == gesture_kind::erase && erased_notes.contains(value.id))
+						continue;
+
+					const float raw_x0 = view.roll_min.x + float((double(value.start_tick) - view_start) * x_scale);
+					const float raw_x1 =
+						std::max(raw_x0 + 2.f, view.roll_min.x + float((double(value.end_tick) - view_start) * x_scale));
+					const float left = std::clamp(raw_x0, roll_left, roll_right);
+					const float right = std::clamp(raw_x1, roll_left, roll_right);
+					const int x0 = int(std::floor(left));
+					const int x1 = std::max(x0 + 2, int(std::ceil(right)));
+					const int key = value.key;
+					const ImU32 color = active_colors[(selected ? 16 : 0) + value.channel];
+					const ImU32 border = bordered && raw_x1 - raw_x0 >= 5.f ? border_color : 0;
+					if (dedup_rows && last_slot[key] >= 0 && last_x0[key] == x0 && last_x1[key] == x1)
+					{
+						auto& slot = note_batch[std::size_t(last_slot[key])];
+						slot.color = color;
+						slot.border = border;
+						continue;
+					}
+					last_x0[key] = x0;
+					last_x1[key] = x1;
+					last_slot[key] = int(note_batch.size());
+					note_batch.push_back({x0, row_y0[key], x1, row_y1[key], color, border, 1});
+				}
+				if (cacheable)
+				{
+					store_batch_geometry();
+					note_batch_valid = true;
+				}
+			}
+			for (const auto& quad : note_batch)
+			{
+				const ImVec2 a(float(quad.x0), float(quad.y0));
+				const ImVec2 b(float(quad.x1), float(quad.y1));
+				draw->AddRectFilled(a, b, quad.color);
+				if (quad.border)
+					draw->AddRect(a, b, quad.border);
+			}
+		}
+		else
 		{
 			for (const auto& [value, selected] : display_notes)
 			{
-				if (value.track_index == document->get_active_track() || value.key < view.low || value.key > view.high)
+				if (value.track_index != document->get_active_track() || value.key < view.low || value.key > view.high)
+					continue;
+				if (gesture == gesture_kind::erase && erased_notes.contains(value.id))
 					continue;
 
-				render_note(value, selected, true, false);
+				render_note(value, selected, false, false);
 			}
-		}
-		for (const auto& [value, selected] : display_notes)
-		{
-			if (value.track_index != document->get_active_track() || value.key < view.low || value.key > view.high)
-				continue;
-			if (gesture == gesture_kind::erase && erased_notes.contains(value.id))
-				continue;
-
-			render_note(value, selected, false, false);
 		}
 
 		if (gesture == gesture_kind::move || gesture == gesture_kind::resize || gesture == gesture_kind::stretch)
 		{
-			for (const auto& value : gesture_notes)
+			if (gesture_notes.size() >= 1024)
 			{
-				auto first = static_cast<double>(value.start_tick);
-				auto last = static_cast<double>(value.end_tick);
-				int pitch = value.key;
+				std::array<int, midi_key_count> row_y0, row_y1;
+				for (int key = view.low; key <= view.high; ++key)
+				{
+					const float y = view.y_at(key);
+					row_y0[key] = int(std::floor(y + .5f));
+					row_y1[key] = std::max(row_y0[key] + 2,
+						int(std::ceil(y + std::max(2.f, view.key_height - .5f))));
+				}
+				std::array<int, midi_key_count> last_x0, last_x1, last_slot;
+				last_slot.fill(-1);
+				preview_batch.clear();
+				const double x_scale = view.x_scale;
+				const double view_start = double(view.start);
+				const float roll_left = view.roll_min.x - 2.f, roll_right = view.roll_max.x + 2.f;
+				const bool dedup_rows = view.key_height >= 1.f;
+				const bool bordered = view.key_height >= 5;
+				const ImU32 preview_color = note_color(0, 0, true);
+				for (const auto& value : gesture_notes)
+				{
+					double first = static_cast<double>(value.start_tick);
+					double last = static_cast<double>(value.end_tick);
+					int pitch = value.key;
+					if (gesture == gesture_kind::move)
+					{
+						first += static_cast<double>(delta_tick);
+						last += static_cast<double>(delta_tick);
+						pitch += delta_key;
+					}
+					else if (gesture == gesture_kind::resize)
+						last = std::max(first + 1., last + static_cast<double>(delta_tick));
+					else
+					{
+						first = static_cast<double>(stretch_begin) +
+							(first - static_cast<double>(stretch_begin)) * stretch_factor;
+						last = static_cast<double>(stretch_begin) +
+							(last - static_cast<double>(stretch_begin)) * stretch_factor;
+					}
+					pitch = std::clamp(pitch, 0, midi_key_max);
+					if (pitch < view.low || pitch > view.high)
+						continue;
+					const float raw_x0 = view.roll_min.x + float((first - view_start) * x_scale);
+					const float raw_x1 = std::max(raw_x0 + 2.f, view.roll_min.x + float((last - view_start) * x_scale));
+					const float left = std::clamp(raw_x0, roll_left, roll_right);
+					const float right = std::clamp(raw_x1, roll_left, roll_right);
+					const int x0 = int(std::floor(left));
+					const int x1 = std::max(x0 + 2, int(std::ceil(right)));
+					const ImU32 border = bordered && raw_x1 - raw_x0 >= 5.f ? IM_COL32_WHITE : 0;
+					if (dedup_rows && last_slot[pitch] >= 0 && last_x0[pitch] == x0 && last_x1[pitch] == x1)
+					{
+						preview_batch[std::size_t(last_slot[pitch])].border = border;
+						continue;
+					}
+					last_x0[pitch] = x0;
+					last_x1[pitch] = x1;
+					last_slot[pitch] = int(preview_batch.size());
+					preview_batch.push_back(
+						{x0, row_y0[pitch], x1, row_y1[pitch], preview_color, border, 1});
+				}
+				for (const auto& quad : preview_batch)
+				{
+					const ImVec2 a(float(quad.x0), float(quad.y0));
+					const ImVec2 b(float(quad.x1), float(quad.y1));
+					draw->AddRectFilled(a, b, quad.color);
+					if (quad.border)
+						draw->AddRect(a, b, quad.border);
+				}
+			}
+			else
+			{
+				for (const auto& value : gesture_notes)
+				{
+					auto first = static_cast<double>(value.start_tick);
+					auto last = static_cast<double>(value.end_tick);
+					int pitch = value.key;
 
-				if (gesture == gesture_kind::move)
-				{
-					first += static_cast<double>(delta_tick);
-					last += static_cast<double>(delta_tick);
-					pitch += delta_key;
-				}
-				else if (gesture == gesture_kind::resize)
-				{
-					last = std::max(first + 1., last + static_cast<double>(delta_tick));
-				}
-				else
-				{
-					first = static_cast<double>(stretch_begin) +
-						(first - static_cast<double>(stretch_begin)) * stretch_factor;
-					last = static_cast<double>(stretch_begin) +
-						(last - static_cast<double>(stretch_begin)) * stretch_factor;
-				}
+					if (gesture == gesture_kind::move)
+					{
+						first += static_cast<double>(delta_tick);
+						last += static_cast<double>(delta_tick);
+						pitch += delta_key;
+					}
+					else if (gesture == gesture_kind::resize)
+					{
+						last = std::max(first + 1., last + static_cast<double>(delta_tick));
+					}
+					else
+					{
+						first = static_cast<double>(stretch_begin) +
+							(first - static_cast<double>(stretch_begin)) * stretch_factor;
+						last = static_cast<double>(stretch_begin) +
+							(last - static_cast<double>(stretch_begin)) * stretch_factor;
+					}
 
-				render_note(value, false, false, true, first, last, std::clamp(pitch, 0, midi_key_max));
+					render_note(value, false, false, true, first, last, std::clamp(pitch, 0, midi_key_max));
+				}
 			}
 		}
 		else if (gesture == gesture_kind::draw)
@@ -1806,28 +2145,117 @@ struct editor_panel::impl
 
 		if (lane == lane_kind::velocity)
 		{
-			for (const auto& [value, selected] : display_notes)
+			const auto active = document->get_active_track();
+			const std::size_t columns = std::size_t(std::max(1.f, std::ceil(view.width))) + 2;
+			bool dense = display_notes.size() > std::max<std::size_t>(1024, columns * 2);
+			if (dense && ghosts)
 			{
-				if (value.track_index != document->get_active_track())
-					continue;
+				std::size_t active_count = 0;
+				for (const auto& [value, selected] : display_notes)
+					active_count += value.track_index == active ? 1 : 0;
+				dense = active_count > columns * 2;
+			}
+			if (dense)
+			{
+				// One stem per pixel column: beyond a couple of notes per column
+				// every further stem is overdrawn by the same few pixels.
+				const bool same_geometry = batch_lane_min.x == view.lane_min.x &&
+					batch_lane_min.y == view.lane_min.y && batch_lane_max.x == view.lane_maximum.x &&
+					batch_lane_max.y == view.lane_maximum.y;
+				const bool cacheable = velocities.empty();
+				if (!cacheable || !velocity_columns_valid || !same_geometry)
+				{
+					std::array<ImU32, 32> active_colors{};
+					for (int channel = 0; channel < 16; ++channel)
+					{
+						active_colors[channel] = note_color(active, channel, false);
+						active_colors[16 + channel] = note_color(active, channel, true);
+					}
+					if (velocity_columns.size() != columns)
+						velocity_columns.resize(columns);
+					for (auto& column : velocity_columns)
+						column = {};
+					const bool adjusting = !velocities.empty();
+					const double x_scale = view.x_scale;
+					const double view_start = double(view.start);
+					const float lane_left = view.lane_min.x;
+					const float lane_span = view.lane_maximum.y - view.lane_min.y;
+					const float y_scale = view.maximum_value > 0. ? float(lane_span / view.maximum_value) : 0.f;
+					for (const auto& [value, selected] : display_notes)
+					{
+						if (value.track_index != active)
+							continue;
 
-				const auto pending_velocity = velocities.find(value.id);
+						const bool held = value.start_tick < view.start;
+						const float x = held
+							? view.lane_min.x + 1.f
+							: view.roll_min.x + float((double(value.start_tick) - view_start) * x_scale);
+						double velocity = value.velocity;
+						if (adjusting)
+						{
+							if (const auto pending = velocities.find(value.id); pending != velocities.end())
+								velocity = pending->second.new_velocity;
+						}
+						const float y = view.lane_maximum.y - float(velocity) * y_scale;
+						const int slot = std::clamp(int(std::floor(x - lane_left)), 0, int(columns) - 1);
+						auto& column = velocity_columns[std::size_t(slot)];
+						if (!column.used || (selected && !column.selected) ||
+							(selected == column.selected && y < column.y))
+						{
+							column.used = true;
+							column.selected = selected;
+							column.y = y;
+							column.color = active_colors[(selected ? 16 : 0) + value.channel];
+						}
+						if (held)
+							column.held = true;
+					}
+					if (cacheable)
+					{
+						batch_lane_min = view.lane_min;
+						batch_lane_max = view.lane_maximum;
+						velocity_columns_valid = true;
+					}
+				}
+				for (std::size_t slot = 0; slot < columns; ++slot)
+				{
+					const auto& column = velocity_columns[slot];
+					if (!column.used)
+						continue;
+					const float x = view.lane_min.x + float(slot);
+					draw->AddLine(ImVec2(x, view.lane_maximum.y), ImVec2(x, column.y), column.color, 2.f);
+					if (column.held)
+						draw->AddLine(ImVec2(x, column.y), ImVec2(x + scaled(velocity_brush_radius), column.y),
+							column.color, 2.f);
+					else
+						draw->AddCircleFilled(ImVec2(x, column.y), 3.f, column.color);
+				}
+			}
+			else
+			{
+				for (const auto& [value, selected] : display_notes)
+				{
+					if (value.track_index != active)
+						continue;
 
-				// A note held from before the view keeps its stem at the left edge,
-				// capped by a flag as wide as the brush instead of a dot.
-				const bool held = value.start_tick < view.start;
-				const float x = held ? view.lane_min.x + 1.f : view.x_at(double(value.start_tick)),
-					y = view.lane_y(pending_velocity == velocities.end()
-						? value.velocity
-						: pending_velocity->second.new_velocity);
+					const auto pending_velocity = velocities.find(value.id);
 
-				const auto color = note_color(value.track_index, value.channel, selected);
+					// A note held from before the view keeps its stem at the left edge,
+					// capped by a flag as wide as the brush instead of a dot.
+					const bool held = value.start_tick < view.start;
+					const float x = held ? view.lane_min.x + 1.f : view.x_at(double(value.start_tick)),
+						y = view.lane_y(pending_velocity == velocities.end()
+							? value.velocity
+							: pending_velocity->second.new_velocity);
 
-				draw->AddLine(ImVec2(x, view.lane_maximum.y), ImVec2(x, y), color, 2.f);
-				if (held)
-					draw->AddLine(ImVec2(x, y), ImVec2(x + scaled(velocity_brush_radius), y), color, 2.f);
-				else
-					draw->AddCircleFilled(ImVec2(x, y), 3.f, color);
+					const auto color = note_color(value.track_index, value.channel, selected);
+
+					draw->AddLine(ImVec2(x, view.lane_maximum.y), ImVec2(x, y), color, 2.f);
+					if (held)
+						draw->AddLine(ImVec2(x, y), ImVec2(x + scaled(velocity_brush_radius), y), color, 2.f);
+					else
+						draw->AddCircleFilled(ImVec2(x, y), 3.f, color);
+				}
 			}
 		}
 		else
@@ -2038,6 +2466,17 @@ struct editor_panel::impl
 						hit.id, io.KeyCtrl ? midi_editor::select_mode::add : midi_editor::select_mode::replace);
 
 				gesture_notes = document->get_selected_notes();
+				if (!gesture_notes.empty())
+				{
+					gesture_earliest = gesture_notes.front().start_tick;
+					gesture_lowest = gesture_highest = gesture_notes.front().key;
+					for (const auto& value : gesture_notes)
+					{
+						gesture_earliest = std::min(gesture_earliest, value.start_tick);
+						gesture_lowest = std::min(gesture_lowest, int(value.key));
+						gesture_highest = std::max(gesture_highest, int(value.key));
+					}
+				}
 				gesture = view.x_at(double(hit.end_tick)) - mouse.x <= scaled(note_resize_handle_width)
 					? gesture_kind::resize
 					: gesture_kind::move;
@@ -2130,17 +2569,8 @@ struct editor_panel::impl
 
 			if (gesture == gesture_kind::move && !gesture_notes.empty())
 			{
-				tick earliest = gesture_notes.front().start_tick;
-				int lowest = gesture_notes.front().key, highest = lowest;
-				for (const auto& value : gesture_notes)
-				{
-					earliest = std::min(earliest, value.start_tick);
-					lowest = std::min(lowest, int(value.key));
-					highest = std::max(highest, int(value.key));
-				}
-
-				delta_tick = std::max(delta_tick, -std::int64_t(earliest));
-				delta_key = std::clamp(delta_key, -lowest, midi_key_max - highest);
+				delta_tick = std::max(delta_tick, -std::int64_t(gesture_earliest));
+				delta_key = std::clamp(delta_key, -gesture_lowest, midi_key_max - gesture_highest);
 			}
 		}
 		else if (gesture == gesture_kind::stretch)
@@ -2269,9 +2699,34 @@ struct editor_panel::impl
 	{
 		const canvas_view view(*this);
 		const bool velocity_lane = show_lane && lane == lane_kind::velocity;
-		document->get_display_notes(display_notes, view.start, view.start + view.duration,
-			std::uint8_t(velocity_lane ? 0 : view.low), std::uint8_t(velocity_lane ? 127 : view.high),
-			ghosts ? midi_editor::all_tracks : document->get_active_track());
+		const int snapshot_low = velocity_lane ? 0 : view.low;
+		const int snapshot_high = velocity_lane ? 127 : view.high;
+		const auto snapshot_track = ghosts ? midi_editor::all_tracks : document->get_active_track();
+		const auto active_track = int(document->get_active_track());
+		const auto generation = document->get_note_generation();
+		const auto selection = document->get_selection_version();
+		if (!display_cache_valid || display_cache_document != document.get() ||
+			display_cache_generation != generation || display_cache_selection != selection ||
+			display_cache_start != view.start || display_cache_duration != view.duration ||
+			display_cache_low != snapshot_low || display_cache_high != snapshot_high ||
+			display_cache_track != snapshot_track || display_cache_active != active_track)
+		{
+			document->get_display_notes(display_notes, view.start, view.start + view.duration,
+				std::uint8_t(snapshot_low), std::uint8_t(snapshot_high), snapshot_track);
+			display_cache_document = document.get();
+			display_cache_generation = generation;
+			display_cache_selection = selection;
+			display_cache_start = view.start;
+			display_cache_duration = view.duration;
+			display_cache_low = snapshot_low;
+			display_cache_high = snapshot_high;
+			display_cache_track = snapshot_track;
+			display_cache_active = active_track;
+			display_cache_valid = true;
+			note_batch_valid = false;
+			ghost_batch_valid = false;
+			velocity_columns_valid = false;
+		}
 		ImGui::InvisibleButton("Piano roll canvas", view.size,
 			ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
 		const bool hovered = ImGui::IsItemHovered();
@@ -2448,11 +2903,12 @@ struct editor_panel::impl
 				"Controller lane: left paints, right draws a ramp; a value set before the view enters from its "
 				"left edge.");
 			ImGui::TextWrapped(
-				"Ctrl+Z/Y undo/redo; Ctrl+C/X/V/B copy/cut/paste/duplicate; Ctrl+A/D select track/deselect; Shift+C "
+				"Ctrl+Z/Y undo/redo; Compact merges edits into the score and clears undo history; "
+				"Ctrl+C/X/V/B copy/cut/paste/duplicate; Ctrl+A/D select track/deselect; Shift+C "
 				"selects channel; Alt+C assigns channel. P/E/D/C/Y choose Draw/Select/Erase/Split/Playback. Arrows "
 				"move; Ctrl+Up/Down transposes octaves. Q quantizes; Ctrl+G glues overlapping or touching notes. "
-				"Space plays from view. Alt+U/Y/W/O opens Chopper/Flip/Claw/LFO. Esc cancels a gesture, or "
-				"deselects.");
+				"Space plays from view. Alt+U/Y/W/O opens Chopper/Flip/Claw/LFO with its last settings; Enter "
+				"accepts the tool and Esc cancels it. Esc cancels a gesture, or deselects.");
 		}
 	}
 
@@ -2464,8 +2920,10 @@ struct editor_panel::impl
 		ImGui::SetNextWindowSize({std::min(scaled(1180.f), display.x - 84.f),
 			std::max(scaled(420.f), std::min(scaled(790.f), display.y - 116.f))}, ImGuiCond_FirstUseEver);
 
+		editor_focused = false;
 		if (begin_folded_window("MIDI editor", open, ImGuiWindowFlags_NoScrollWithMouse))
 		{
+			editor_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 			transport = playback.snapshot();
 			if (transport.error != last_playback_error)
 			{
@@ -2500,7 +2958,10 @@ struct editor_panel::impl
 					ImGui::TextWrapped("%s", transport.error.c_str());
 
 				if (loaded)
+				{
 					draw_document();
+					meta_editor.draw(*document);
+				}
 				else
 				{
 					ImGui::TextWrapped(
