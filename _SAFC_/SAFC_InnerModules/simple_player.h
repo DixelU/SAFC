@@ -300,6 +300,11 @@ struct simple_player
 		// snapshot under its mutex only when this changed.
 		std::atomic<uint32_t> clock_generation{0};
 
+		// Spill settings for the visuals note rings: lets the falling-note
+		// store spill to temp files under memory pressure during long or
+		// dense offline renders instead of growing the ring in RAM.
+		spill_settings visual_spill_settings;
+
 		// Lookahead limits: parser throttles when too far ahead
 		static constexpr uint64_t max_lookahead_us = 5000000;  // 5 seconds max lookahead
 		static constexpr uint64_t min_lookahead_us = 2500000;  // 2.5 seconds min before resuming parse
@@ -397,6 +402,10 @@ struct simple_player
 		//init_midi_out(devices.size() - 1);
 
 		warnings = std::make_shared<printing_logger>("33");
+
+		// Let the falling-note visuals spill ring blocks to temp files
+		// under memory pressure instead of growing unbounded in RAM.
+		state.visuals.set_spill_settings(&state.visual_spill_settings);
 	}
 
 	void refresh_devices() { update_devices(); }

@@ -13,6 +13,7 @@
 #include <string>
 #include <system_error>
 #include <type_traits>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -242,5 +243,9 @@ struct spillable_allocator
 	template<typename U>
 	bool operator==(const spillable_allocator<U>&) const noexcept { return true; }
 };
+
+// Vector whose blocks may spill to temp files under memory pressure.
+template<typename T>
+using spillable_vector = std::vector<T, spillable_allocator<T>>;
 
 #endif // SAF_SPILLABLE_ALLOCATOR

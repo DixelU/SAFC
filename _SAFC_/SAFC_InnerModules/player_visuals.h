@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "timed_event_queue.h"
+#include "spillable_allocator.h"
 
 #ifndef SIMPLE_PLAYER_FORCE_NO_INLINE
 #define SIMPLE_PLAYER_FORCE_NO_INLINE
@@ -69,7 +70,9 @@ struct simple_player_visuals
 		static constexpr size_t min_capacity = 1024;
 		static constexpr size_t compaction_floor = 4096;
 
-		std::vector<note_record> records;	// capacity = records.size(), power of two
+		spill_settings* settings = nullptr;	// when non-null, blocks may spill to temp files
+		spillable_vector<note_record> records{
+			spillable_allocator<note_record>(settings)};
 		uint64_t tail_seq = 0;				// oldest retained record
 		uint64_t head_seq = 0;				// one past the newest
 		size_t dead_count = 0;
@@ -98,7 +101,7 @@ struct simple_player_visuals
 
 		void clear()
 		{
-			std::vector<note_record>().swap(records);
+			spillable_vector<note_record>().swap(records);
 			tail_seq = head_seq = 0;
 			dead_count = 0;
 			std::vector<uint8_t>().swap(page_dirty);
@@ -154,7 +157,10 @@ struct simple_player_visuals
 		void grow()
 		{
 			const size_t next_capacity = records.empty() ? min_capacity : records.size() * 2;
-			std::vector<note_record> next(next_capacity);
+			// Use the current spill settings so a newly-enabled spill
+			// allocator takes effect on the next growth.
+			spillable_vector<note_record> next(
+				next_capacity, spillable_allocator<note_record>(settings));
 			const size_t next_mask = next_capacity - 1;
 			for (uint64_t seq = tail_seq; seq != head_seq; ++seq)
 				next[static_cast<size_t>(seq & next_mask)] = at(seq);
@@ -214,7 +220,10 @@ struct simple_player_visuals
 			size_t next_capacity = min_capacity;
 			while (next_capacity < live_count + live_count / 2 + 1)
 				next_capacity *= 2;
-			std::vector<note_record> next(next_capacity);
+			// Use the current spill settings so a newly-enabled spill
+			// allocator takes effect on the next compaction.
+			spillable_vector<note_record> next(
+				next_capacity, spillable_allocator<note_record>(settings));
 			const size_t next_mask = next_capacity - 1;
 			uint64_t next_seq = 0;
 			for (uint64_t seq = tail_seq; seq != head_seq; ++seq)
@@ -348,6 +357,16 @@ struct simple_player_visuals
 	// Mutex held by render thread during cull+iteration and by playback_thread during reset().
 	// Prevents data race between visuals.reset() (clear) and concurrent render iteration.
 	mutable std::mutex access_mutex;
+
+	// When non-null, note ring blocks may spill to temp files under memory pressure.
+	spill_settings* spill = nullptr;
+
+	void set_spill_settings(spill_settings* s)
+	{
+		spill = s;
+		rings[0].settings = s;
+		rings[1].settings = s;
+	}
 
 	// Generate unique track_id from track index and channel
 	static uint32_t make_color_id(size_t track_index, uint8_t channel)

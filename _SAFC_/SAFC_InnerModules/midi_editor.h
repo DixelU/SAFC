@@ -1120,14 +1120,21 @@ private:
 	struct loaded_note_data
 	{
 		static constexpr std::size_t block_size = 1024;
-		std::vector<piano_note> notes;
+		spill_settings spill;
+		spillable_vector<piano_note> notes;
+
+		loaded_note_data()
+			: notes(spillable_allocator<piano_note>(&spill))
+		{
+		}
 		std::vector<tick_type> block_max_end;
 	};
 	std::shared_ptr<loaded_note_data> notes_storage = std::make_shared<loaded_note_data>();
-	std::vector<piano_note>& base_notes() const { return notes_storage->notes; }
+	spillable_vector<piano_note>& base_notes() const { return notes_storage->notes; }
 	std::unordered_map<note_id_type, piano_note> edited_notes;
 	std::unordered_set<note_id_type> suppressed_base_note_ids;
-	mutable std::vector<note_id_type> base_note_index_by_id;
+	spill_settings editor_spill_settings_;
+	mutable spillable_vector<note_id_type> base_note_index_by_id;
 	std::size_t logical_note_count = 0;
 	// Advances on every note change (edit, undo, load), so a frontend can cache
 	// per-view derived data such as which tracks have notes in the viewport.
@@ -1431,7 +1438,8 @@ public:
 	midi_editor()
 		: is_dirty(false), is_loaded(false), ppqn(480), ticks_per_beat(480),
 		view_start_tick(0), view_duration_ticks(480 * 4),
-		view_key_low(0), view_key_high(127), zoom_level(1.0f)
+		view_key_low(0), view_key_high(127), zoom_level(1.0f),
+		base_note_index_by_id(spillable_allocator<note_id_type>(&editor_spill_settings_))
 	{
 	}
 
@@ -1487,6 +1495,12 @@ public:
 			ppqn = 480;
 
 		ticks_per_beat = ppqn;
+
+		// Pre-allocate note storage: at most one note event per 3 file bytes,
+		// so this is a hard upper bound on the note count. With the spillable
+		// allocator this only reserves address space (or a sparse temp file);
+		// pages are committed as notes are actually parsed.
+		base_notes().reserve(size / 3);
 
 		// Progress reporting: at most ~200 updates, at least 1 MB apart
 		progress_begin = begin;
@@ -4544,7 +4558,7 @@ public:
 		}
 
 		std::shared_ptr<const snapshot_data> data_;
-		const std::vector<piano_note>& base_notes_;
+		const spillable_vector<piano_note>& base_notes_;
 		const std::vector<piano_note>& notes_; // sparse edited/inserted notes, sorted
 		const std::vector<control_ev>& controls_;
 		const std::vector<std::pair<tick_type, std::uint32_t>>& tempo_;
