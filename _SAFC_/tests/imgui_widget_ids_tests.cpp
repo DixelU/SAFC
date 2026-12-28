@@ -170,7 +170,12 @@ void check_literal_combo()
         combo_id = ImGui::GetID("##output");
         auto* parent_draw = ImGui::GetWindowDrawList();
         const int first_vertex = parent_draw->VtxBuffer.Size;
+        // ImGui can draw the native arrow as a textured stroke. Keep its
+        // geometry on the white pixel so the UV check counts only glyphs.
+        const auto flags = parent_draw->Flags;
+        parent_draw->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
         popup_open = ui::begin_literal_combo("##output", names[selected]);
+        parent_draw->Flags = flags;
         preview_vertices = 0;
         preview_right = position.x;
         const auto text_color = ImGui::GetColorU32(ImGuiCol_Text);
@@ -178,8 +183,6 @@ void check_literal_combo()
         for (int index = first_vertex; index < parent_draw->VtxBuffer.Size; ++index)
         {
             const auto& vertex = parent_draw->VtxBuffer[index];
-            // The native arrow also uses the text color, but its solid
-            // triangle samples the white pixel rather than a font glyph.
             if (vertex.col == text_color &&
                 (vertex.uv.x != white_pixel.x || vertex.uv.y != white_pixel.y))
             {
@@ -343,6 +346,8 @@ void check_project_rows_and_properties()
 
     const auto play_id = [&](int file)
     { return ImHashStr("Play", 0, scoped_int(properties->ID, file)); };
+    const auto diagnose_id = [&](int file)
+    { return ImHashStr("Diagnose", 0, scoped_int(properties->ID, file)); };
     const auto ppqn_id = [&](int file)
     {
         auto seed = ImHashStr("File timing", 0, scoped_int(properties->ID, file));
@@ -350,11 +355,14 @@ void check_project_rows_and_properties()
         return ImHashStr("##value", 0, seed);
     };
     require(probe_item_id(play_id(first_file), draw) == 1, "The first file's properties lack a stable file ID scope.");
+    require(probe_item_id(diagnose_id(first_file), draw) == 1, "Diagnose must be scoped to the selected file.");
     require(probe_item_id(ppqn_id(first_file), draw) == 1, "The first file's editable PPQN lacks a stable file ID scope.");
     require(probe_item_id(play_id(second_file), draw) == 0, "Unselected file properties share the selected file's IDs.");
 
     const ImVec2 second_row{files->WorkRect.Min.x + 30.f, (files->RowPosY1 + files->RowPosY2) * .5f};
     click(second_row, draw);
+    require(probe_item_id(diagnose_id(second_file), draw) == 1 && probe_item_id(diagnose_id(first_file), draw) == 0,
+        "Diagnose did not follow the project selection.");
     require(probe_item_id(play_id(second_file), draw) == 1, "Native project row selection did not switch the properties' file ID.");
     require(probe_item_id(ppqn_id(second_file), draw) == 1, "Editable PPQN reused the previously selected file's ID.");
     require(probe_item_id(play_id(first_file), draw) == 0, "Previous file controls remain active in the new file's properties.");

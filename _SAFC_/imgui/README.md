@@ -190,6 +190,55 @@ Debug/Release and x64/x86 are available. x86 maps to the `Win32` output director
 The project uses the v145 toolset and the latest installed Windows SDK.
 Both build systems embed the same icon and version resource.
 
+### Deep MIDI diagnostics
+
+Choose **Diagnostics** > **Open MIDI...** to inspect a raw file, including one
+that Project rejects. For a file already in Project, select it and choose
+**Diagnose**. Both inspect the original bytes without applying project edits.
+Normal playback and merge behavior are unchanged.
+
+Select a finding to see the suspected byte in brackets, its absolute offset
+in hexadecimal and decimal, and the downstream failure and resume positions
+when known. Tracks are numbered from 1. **Errors only** filters out warnings
+when both are present. **Copy details** copies the selected explanation and
+byte context. The inspector retains up to 128 examples per issue and includes
+all occurrences in the totals.
+
+The inspector checks headers, timing division, chunk boundaries, end markers,
+variable-length quantities, event data, known meta lengths, running status
+and note pairing. After a decoding error it can test recent event boundaries
+for a missing delta, check whether a writer carried running status across a
+meta or SysEx event, or look for several consistent events in the same track.
+An isolated long run of zeros can be valid and only warrants a warning.
+
+**Relative tick** (shown with a plus sign) means the original absolute time
+is unknown after a gap or missing delta. Counts include events decoded under
+the proposed interpretation, including meta events, SysEx and end markers.
+These are clues for manual recovery. A valid parse cannot prove that the
+original event identities and timing survived.
+
+**Save corrected copy...** appears only when all errors can be addressed by
+one-byte length substitutions on known meta events, with no skipped bytes or
+omitted findings. For example, a tempo event may declare two bytes where
+reading three restores alignment with the following events. SAFC checks the
+reviewed findings again, changes only those length bytes and rescans a
+temporary copy before publishing it under a new name. Existing files are
+never replaced. Guessed statuses, missing waits and gaps cannot be exported.
+The usual merge processor already rebuilds track sizes and writes end markers.
+
+The same inspector is available from a terminal.
+
+```powershell
+SAFC.exe --diagnose input.mid
+SAFC.exe --diagnose input.mid --save-copy corrected.mid
+```
+
+The first command prints a read-only report. The second requests all supported
+corrections. Exit code 0 means inspection found no errors (warnings are allowed)
+or a requested copy was saved. Code 2 means the inspection found errors or the
+requested corrections were unavailable. Code 1 indicates an argument, I/O or
+verification failure.
+
 ### SAFOR export
 
 Select a MIDI in **Project**, click **SAFOR...** under **Selected MIDI**, choose
@@ -321,7 +370,8 @@ ctest --test-dir build/imgui -R '^safc-(imgui-|visual-algorithms)' --output-on-f
 | `safc-imgui-playback` | External sources, nested/archive member selection, cancellation, replay and actual short sine-based MP4 rendering |
 | `safc-imgui-piano-render` | Real OpenGL pixels in all overlap modes; catches the x86 diagonal-border regression |
 | `safc-visual-algorithms` | Exact overlap fragments/order against the original algorithm and editor display snapshots through filtering, selection, edits, undo and redo |
-| `safc-imgui-cli` | JSON validation, integer precision, input identity and processing output |
+| `safc-imgui-cli` | JSON validation, integer precision, input identity, processing output and diagnostics CLI |
+| `safc-midi-diagnostics` | Synthetic corruption, conservative corrections, byte preservation, cancellation and bounded reporting. Enable `SAFC_BUILD_PROCESSOR_TESTS` to build it. |
 | `safc-imgui-update` | Stable release/architecture selection, bounded extraction, offline staging, cancellation, replacement of a running local fixture, rollback and backup retention |
 | `safc-imgui-update-preferences` | Legacy update opt-out import and persistence in an isolated temporary registry subtree |
 | `safc-imgui-window-icon` | Embedded resources in both executables and matching native large/small icon pixels |

@@ -1,6 +1,14 @@
 find_package(Threads REQUIRED)
 
 if(SAFC_BUILD_PROCESSOR_TESTS)
+    add_executable(safc-midi-diagnostics-tests midi_diagnostics_tests.cpp
+        ../SAFC_InnerModules/midi_diagnostics.cpp)
+    target_compile_features(safc-midi-diagnostics-tests PRIVATE cxx_std_23)
+    target_link_libraries(safc-midi-diagnostics-tests PRIVATE Threads::Threads)
+    add_test(NAME safc-midi-diagnostics COMMAND safc-midi-diagnostics-tests
+        "${CMAKE_CURRENT_BINARY_DIR}/midi-diagnostics-test-data")
+    set_tests_properties(safc-midi-diagnostics PROPERTIES TIMEOUT 60)
+
     add_executable(safc-midi-scanner-tests midi_track_scanner_tests.cpp)
     target_compile_features(safc-midi-scanner-tests PRIVATE cxx_std_23)
     target_link_libraries(safc-midi-scanner-tests PRIVATE Threads::Threads)

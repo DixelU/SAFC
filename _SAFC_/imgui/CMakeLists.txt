@@ -18,6 +18,7 @@ add_library(safc_imgui_core STATIC
 	editor_panel.cpp
 	meta_event_editor.cpp
 	analysis_panel.cpp
+	diagnostics_panel.cpp
 	mapping_panel.cpp
 	preferences.cpp
 	project_session.cpp
@@ -28,6 +29,7 @@ add_library(safc_imgui_core STATIC
 	../app/project_model.cpp
 	../SAFC_InnerModules/midi_editor_tools.cpp
 	../SAFC_InnerModules/safor.cpp
+	../SAFC_InnerModules/midi_diagnostics.cpp
 	../SAFC_InnerModules/compressed_midi_event_source.cpp
 	../SAFC_InnerModules/prepared_midi_event_source.cpp
 	../SAFC_InnerModules/simple_player_video_export.cpp

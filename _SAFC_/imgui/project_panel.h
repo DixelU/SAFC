@@ -14,7 +14,7 @@ class project_panel
 public:
 	project_panel(project_session& project, analysis_panel& analysis, native_dialogs dialogs);
 	void draw(bool* open);
-	std::function<void(std::wstring)> play, edit;
+	std::function<void(std::wstring)> play, edit, diagnose;
 	std::function<void()> show_analysis;
 
 private:

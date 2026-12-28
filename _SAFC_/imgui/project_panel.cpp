@@ -151,9 +151,18 @@ void project_panel::properties(file_settings& file)
 		if (show_analysis)
 			show_analysis();
 	}
-	const float available = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - ImGui::GetItemRectMax().x;
-	if (available > ImGui::CalcTextSize("SAFOR...").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x)
-		ImGui::SameLine();
+	const auto same_line_if_fits = [](const char* label)
+	{
+		const float available =
+			ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - ImGui::GetItemRectMax().x;
+		if (available > ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x)
+			ImGui::SameLine();
+	};
+	same_line_if_fits("Diagnose");
+	if (ImGui::Button("Diagnose") && diagnose)
+		diagnose(file.filename);
+	ImGui::SetItemTooltip("Inspect the original file for damaged MIDI events without changing it.");
+	same_line_if_fits("SAFOR...");
 	draw_safor_export(file);
 	if (ImGui::BeginTable("File timing", 2, ImGuiTableFlags_SizingStretchSame))
 	{

@@ -16,6 +16,7 @@
 #include "project_panel.h"
 #include "editor_panel.h"
 #include "analysis_panel.h"
+#include "diagnostics_panel.h"
 #include "video_export_panel.h"
 #include "preferences.h"
 #include "cli.h"
@@ -306,6 +307,7 @@ struct workspace
 	ui::playback_session playback;
 	ui::project_session project;
 	ui::analysis_panel analysis;
+	ui::diagnostics_panel diagnostics;
 	ui::editor_panel editor;
 	ui::video_export_panel video;
 	ui::project_panel project_view;
@@ -322,7 +324,8 @@ struct workspace
 	float seek_position{};
 	bool seek_editing{}, player_open = true, synth_open = true, reset_layout = true;
 	bool focus_player{}, focus_synth{};
-	bool project_open = true, editor_open = false, analysis_open = false, video_open = false, settings_open = false;
+	bool project_open = true, editor_open = false, analysis_open = false, diagnostics_open = false;
+	bool video_open = false, settings_open = false;
 	bool simulate_lag = false, parallel_decode = false, exit_prompt = false, exiting = false;
 	bool restart_after_update = false;
 	int overlap_mode = 0;
@@ -332,8 +335,8 @@ struct workspace
 	ImVec2 player_position{}, player_size{}, limiter_center{};
 
 	workspace(ui::native_dialogs d, bool test)
-		: dialogs(std::move(d)), analysis(dialogs), editor(playback, dialogs), video(playback, dialogs),
-		  project_view(project, analysis, dialogs), test_mode(test)
+		: dialogs(std::move(d)), analysis(dialogs), diagnostics(dialogs), editor(playback, dialogs),
+		  video(playback, dialogs), project_view(project, analysis, dialogs), test_mode(test)
 	{
 		if (!test)
 			birthday = ui::birthday_notification::today();
@@ -362,6 +365,12 @@ struct workspace
 		{
 			analysis_open = true;
 			ImGui::SetWindowFocus("MIDI analysis");
+		};
+		project_view.diagnose = [this](std::wstring path)
+		{
+			diagnostics.open_file(std::move(path));
+			diagnostics_open = true;
+			ImGui::SetWindowFocus("Deep MIDI diagnostics");
 		};
 		if (test)
 			project_open = false;
@@ -401,6 +410,7 @@ struct workspace
 		video.shutdown();
 		editor.shutdown();
 		analysis.shutdown();
+		diagnostics.shutdown();
 		project.shutdown();
 		playback.shutdown();
 		updates.shutdown();
@@ -544,6 +554,11 @@ void draw_workspace_navigation(workspace& app, const workspace_layout& layout)
 	{
 		app.analysis_open = true;
 		ImGui::SetWindowFocus("MIDI analysis");
+	}
+	if (panel_button("Diagnostics", app.diagnostics_open, "Inspect the original bytes of a damaged MIDI"))
+	{
+		app.diagnostics_open = true;
+		ImGui::SetWindowFocus("Deep MIDI diagnostics");
 	}
 	if (panel_button("Player", app.player_open, "Play MIDIs and archives"))
 	{
@@ -1063,6 +1078,8 @@ void render_workspace(workspace& app, piano_texture& piano, GLFWwindow* window)
 		app.editor.draw(&app.editor_open);
 	if (app.analysis_open)
 		app.analysis.draw(&app.analysis_open);
+	if (app.diagnostics_open)
+		app.diagnostics.draw(&app.diagnostics_open);
 	if (app.video_open)
 		app.video.draw(&app.video_open);
 
@@ -1288,12 +1305,16 @@ void load_fonts(float pixel_size)
 	}
 }
 
-// Call between frames. The OpenGL backend recreates the font texture on NewFrame.
+// Call between frames. New backends process atlas texture updates automatically.
 void apply_interface_scale(float scale, bool recreate_texture)
 {
 	load_fonts(ui::workspace_font_size * scale);
+#ifndef IMGUI_HAS_TEXTURES
 	if (recreate_texture)
 		ImGui_ImplOpenGL3_DestroyFontsTexture();
+#else
+	(void)recreate_texture;
+#endif
 	ui::apply_theme(scale);
 	ImGui::GetIO().FontGlobalScale = 1.f;
 }
@@ -1611,11 +1632,12 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 		if (!smoke && !workflows && argc > 1)
 		{
 			const std::wstring argument = argv[1];
-			if (argument == L"--safor")
+			if (argument == L"--safor" || argument == L"--diagnose")
 			{
 				cli = true;
 				attach_command_line_console();
-				return ui::run_safor_cli({argv + 2, static_cast<std::size_t>(argc - 2)});
+				const std::span<const wchar_t* const> args{argv + 2, static_cast<std::size_t>(argc - 2)};
+				return argument == L"--diagnose" ? ui::run_diagnose_cli(args, std::cout) : ui::run_safor_cli(args);
 			}
 			auto extension = std::filesystem::path(argument).extension().wstring();
 			std::transform(extension.begin(), extension.end(), extension.begin(), towlower);

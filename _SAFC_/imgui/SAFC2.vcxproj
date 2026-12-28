@@ -141,6 +141,7 @@
     <ClCompile Include="editor_panel.cpp" />
     <ClCompile Include="meta_event_editor.cpp" />
     <ClCompile Include="analysis_panel.cpp" />
+    <ClCompile Include="diagnostics_panel.cpp" />
     <ClCompile Include="mapping_panel.cpp" />
     <ClCompile Include="preferences.cpp" />
     <ClCompile Include="project_session.cpp" />
@@ -151,6 +152,7 @@
     <ClCompile Include="..\app\project_model.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\midi_editor_tools.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\safor.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_diagnostics.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\compressed_midi_event_source.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\prepared_midi_event_source.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\simple_player_video_export.cpp" />
@@ -230,6 +232,7 @@
     <ClInclude Include="..\SAFC_InnerModules\spillable_allocator.h" />
     <ClInclude Include="..\SAFC_InnerModules\midi_track_collapse_handler.h" />
     <ClInclude Include="analysis_panel.h" />
+    <ClInclude Include="diagnostics_panel.h" />
     <ClInclude Include="cli.h" />
     <ClInclude Include="editor_panel.h" />
     <ClInclude Include="meta_event_editor.h" />
@@ -271,6 +274,7 @@
     <ClInclude Include="..\SAFC_InnerModules\single_midi_processor_2.h" />
     <ClInclude Include="..\SAFC_InnerModules\single_midi_processor_lean.h" />
     <ClInclude Include="..\SAFC_InnerModules\safor.h" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_diagnostics.h" />
     <ClInclude Include="..\SAFC_InnerModules\syncore_output.h" />
   </ItemGroup>
   <ItemGroup Condition="'$(SAFCEnableSYNCore)' == 'true'">
