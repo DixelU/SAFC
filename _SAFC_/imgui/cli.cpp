@@ -5,6 +5,7 @@
 #include "cli.h"
 #include "project_session.h"
 #include "../JSON/JSON.h"
+#include "../SAFC_InnerModules/midi_diagnostics.h"
 #include "../SAFC_InnerModules/safor.h"
 
 #include <algorithm>
@@ -305,8 +306,15 @@ const char* cli_help()
 	return R"(SAFC ImGui command-line MIDI processing
 
 Usage: SAFC.exe "C:\configs\merge.json"
+       SAFC.exe --diagnose input.mid [--save-copy output.mid]
        SAFC.exe --safor input.mid output.mid [--sustains | --velocity 0..127]
 Help: --help, /help, -?, /?
+
+--diagnose prints findings to standard output and leaves the input untouched.
+--save-copy writes a new file only when every error can be corrected by changing
+one-byte length fields of fixed-size meta events. The destination must be new.
+Exit codes are 0 for a scan without errors or a saved copy, 1 for command or I/O
+failures, and 2 for MIDI errors or a requested copy with no applicable repairs.
 
 SAFOR exports notes and tempos only. It removes overlaps by default.
 --sustains also trims covered notes. --velocity keeps notes at or above
@@ -495,6 +503,59 @@ void load_cli_config(const std::wstring& path, project_session& project, bool lo
 			file.*member = state;
 	}
 	project.data.save_path = std::move(output);
+}
+
+int run_diagnose_cli(std::span<const wchar_t* const> arguments, std::ostream& out)
+{
+	const bool save = arguments.size() == 3 && std::wstring_view(arguments[1]) == L"--save-copy" && *arguments[2];
+	if ((arguments.size() != 1 && !save) || !*arguments.front())
+		throw std::invalid_argument("Usage: SAFC.exe --diagnose input.mid [--save-copy output.mid]");
+
+	// Inspect the original bytes even when the project would reject the header.
+	const auto report = midi_diagnostics::inspect_file(arguments.front());
+	out << (save ? "MIDI diagnostics (original)  " : "MIDI diagnostics (read-only)  ") << utf8(arguments.front()) << '\n'
+		<< "Bytes " << report.bytes << " | Tracks " << report.tracks << " (" << report.declared_tracks
+		<< " declared) | Events " << report.events << " | Running status " << report.running_events
+		<< " | Note-ons " << report.note_ons << '\n';
+	const auto offset = [&](std::uint64_t pos) { out << "0x" << std::hex << pos << std::dec << " (" << pos << ')'; };
+	for (const auto& item : report.findings)
+	{
+		out << "\n[" << midi_diagnostics::name(item.level) << "] " << midi_diagnostics::name(item.code);
+		if (item.track)
+			out << " | Track " << item.track << (item.tick_known ? " | Tick " : " | Relative tick +") << item.tick;
+		out << " | Byte ";
+		offset(item.offset);
+		if (item.detected != item.offset)
+		{
+			out << " | Detected at ";
+			offset(item.detected);
+		}
+		if (item.resume)
+		{
+			out << " | Resume at ";
+			offset(*item.resume);
+		}
+		out << "\n  " << item.message << "\n  " << item.context << '\n';
+	}
+	if (report.omitted)
+		out << "\nAdditional findings included in totals only: " << report.omitted << '\n';
+	out << "\nErrors " << report.errors << " | Warnings " << report.warnings << " | Skipped bytes "
+		<< report.skipped_bytes << '\n';
+	if (!save && report.repairable())
+		out << "Use --save-copy output.mid to apply the proposed length corrections to a new file.\n";
+	if (!out.flush())
+		throw std::runtime_error("Could not write the MIDI diagnostics report.");
+	if (!save)
+		return report.errors ? 2 : 0;
+	if (!report.repairable())
+	{
+		out << (report.errors ? "No copy saved. Some errors require manual review.\n"
+		                      : "No copy saved. No corrections needed.\n") << std::flush;
+		return 2;
+	}
+	midi_diagnostics::save_corrected_copy(arguments.front(), arguments[2], report);
+	out << "Saved corrected copy to " << utf8(arguments[2]) << '\n' << std::flush;
+	return 0;
 }
 
 int run_safor_cli(std::span<const wchar_t* const> arguments)

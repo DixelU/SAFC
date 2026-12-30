@@ -1,4 +1,5 @@
 #include "analysis_panel.h"
+#include "diagnostics_panel.h"
 #include "mapping_panel.h"
 #include "folded_theme.h"
 #include "../app/project_model.h"
@@ -78,6 +79,98 @@ void write_cancellation_fixture(const std::filesystem::path& path)
 		output.write(reinterpret_cast<const char*>(notes), sizeof(notes));
 		
 	output.write(reinterpret_cast<const char*>(end), sizeof(end));
+}
+
+void check_diagnostics(const std::filesystem::path& directory, const std::filesystem::path& cancellation_path)
+{
+	using namespace safc::imgui_ui;
+	const auto path = directory / "diagnose.mid";
+	write_fixture(path);
+	{
+		std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+		file.seekp(25);
+		file.put(2); // Short tempo length, four bytes before the first downstream failure.
+		file.seekp(31);
+		file.put(61); // Now the release of key 60 is unmatched.
+		require(bool(file), "Could not damage the diagnostics fixture.");
+	}
+	native_dialogs dialogs;
+	dialogs.open_midi = [&] { return path.wstring(); };
+	const auto output = directory /
+		("corrected-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".mid");
+	std::wstring suggested;
+	dialogs.save_midi = [&](const std::wstring& name)
+	{
+		suggested = name;
+		return output.wstring();
+	};
+	diagnostics_panel panel(dialogs);
+	bool open = true;
+	const auto draw = [&] { panel.draw(&open); };
+	const auto frame = [&]
+	{
+		ImGui::NewFrame();
+		ImGui::LogToBuffer();
+		draw();
+		const std::string text = GImGui->LogBuffer.c_str();
+		ImGui::LogFinish();
+		ImGui::Render();
+		return text;
+	};
+	frame();
+	ImGuiWindow* content = nullptr;
+	for (auto* window : GImGui->Windows)
+		if (window->ParentWindow == ImGui::FindWindowByName("Deep MIDI diagnostics") &&
+			std::string_view(window->Name).contains("##folded-content"))
+			content = window;
+	require(content != nullptr, "Diagnostics content was not submitted.");
+	ImGui::ActivateItemByID(content->GetID("Open MIDI..."));
+	frame();
+	wait_for([&] { return !panel.busy(); });
+	const auto report = frame();
+	require(report.contains("0x00000019 (25)") && report.contains("[02]") && report.contains("0x0000001D") &&
+		report.contains("Unmatched note-off"), "Diagnostics omitted the suspect field, continuation, or note warning.");
+	require(suggested.empty() && report.contains("1 one-byte meta length fix"),
+		"Inspection must preview the correction before requesting a file.");
+	for (const auto* label : {"Copy details", "Errors only", "Save corrected copy..."})
+		require(imgui_test::probe_item_id(content->GetID(label), draw) == 1,
+			"Missing or conflicting diagnostics control ID.");
+	ImGui::ActivateItemByID(content->GetID("Errors only"));
+	frame();
+	const auto filtered = frame();
+	require(filtered.contains("[02]") && !filtered.contains("Unmatched note-off"), "Diagnostics filter failed.");
+
+	const auto save = [&]
+	{
+		ImGui::ActivateItemByID(content->GetID("Save corrected copy..."));
+		frame();
+		wait_for([&] { return !panel.busy(); });
+		return frame();
+	};
+	const auto saved = save();
+	require(suggested == path.wstring() + L".repaired.mid" && saved.contains("Saved corrected copy") &&
+		saved.contains("[02]"), "Saving lost the original diagnostic or the completion notice.");
+	require(save().contains("Save failed."), "Reusing an existing destination must report the failure.");
+	const auto bytes = [](const std::filesystem::path& source)
+	{
+		std::ifstream stream(source, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(stream), {});
+	};
+	auto original = bytes(path);
+	require(original.at(25) == 2, "Saving a corrected copy changed the original.");
+	original[25] = 3;
+	require(bytes(output) == original, "The copy must differ only in the reviewed length byte.");
+	std::filesystem::remove(output);
+
+	// Cancelling an in-flight scan must release its state even if the worker wins the race.
+	panel.open_file(cancellation_path.wstring());
+	panel.shutdown();
+	require(!panel.busy() && !frame().contains("Copy details"), "Cancelled diagnostics published stale findings.");
+	panel.open_file((directory / "tempo-change.mid").wstring());
+	wait_for([&] { return !panel.busy(); });
+	const auto clean = frame();
+	require(clean.contains("No issues found.") && !clean.contains("Save corrected copy..."),
+		"Clean MIDI offered a repair or failed after cancelling diagnostics.");
 }
 
 void check_note_counts(const std::filesystem::path& path)
@@ -348,6 +441,9 @@ int main(int argc, char** argv)
 		io.AddMouseButtonEvent(0, false);
 		frame_analysis();
 		require(imgui_test::probe_item_id(plot, draw_analysis) == 1, "Checkbox did not restore its graph.");
+		const auto cancellation_path = directory / "cancel-analysis.mid";
+		write_cancellation_fixture(cancellation_path);
+		check_diagnostics(directory, cancellation_path);
 		ImGui::DestroyContext();
 		require(keys->process(127) == 127, "Rendering unexpectedly changed key transform.");
 		require(
@@ -355,8 +451,6 @@ int main(int argc, char** argv)
 		require(pitch->evaluate_as<std::uint16_t>(8192).value_or(0) == 8192,
 		    "Pitch center 8192 became an invalid sentinel.");
 
-		const auto cancellation_path = directory / "cancel-analysis.mid";
-		write_cancellation_fixture(cancellation_path);
 		panel.open_file(cancellation_path.wstring());
 		panel.cancel();
 		wait_for([&] { return !panel.busy(); });

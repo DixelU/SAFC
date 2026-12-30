@@ -11,6 +11,13 @@ And other funky stuff :P
 See the [Dear ImGui workspace guide](./_SAFC_/imgui/README.md) and the [project wiki](https://github.com/DixelU/SAFC/wiki).
 The [SAFC 1.x manual](./LEGACYDOCS.md) documents the original interface.
 
+Open **Diagnostics** or select a MIDI in **Project** and click **Diagnose**
+to investigate damaged events without changing the original. See the
+[diagnostics guide](./_SAFC_/imgui/README.md#deep-midi-diagnostics) for
+the byte-level report, supported corrections and command-line options.
+The [MIDI recovery plan](./_SAFC_/SAFC_InnerModules/MIDI_RECOVERY_PLAN.md)
+tracks implementation progress, remaining work and regression tests.
+
 ## Other stuff
 There's discord server, where SAF apps (SAFC included) were publishing all that time since July/August of 2018: https://discord.gg/CsgEW4P
 

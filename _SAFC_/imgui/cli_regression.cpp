@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 // Standalone core diagnostics for this test executable.
@@ -46,16 +47,91 @@ void write_midi(const std::filesystem::path& path)
 	out.write(reinterpret_cast<const char*>(midi), sizeof(midi));
 }
 
-void write_config(const std::filesystem::path& path, const std::string& text)
+void write_bytes(const std::filesystem::path& path, const std::string& bytes)
 {
 	std::ofstream out(path, std::ios::binary);
-	out << text;
+	out << bytes;
+}
+
+void test_diagnostics(const std::filesystem::path& midi)
+{
+	using namespace safc::imgui_ui;
+	require(std::string(cli_help()).contains("--diagnose input.mid [--save-copy output.mid]"), "Missing diagnostics help.");
+	const wchar_t* clean[] = {midi.c_str()};
+	std::ostringstream out;
+	require(run_diagnose_cli(clean, out) == 0 && out.str().contains("Events 3") &&
+	        out.str().contains("Errors 0 | Warnings 0"),
+	    "Clean MIDI diagnostics failed.");
+
+	const auto path = midi.parent_path() / "test diagnostics.mid";
+	const wchar_t* damaged[] = {path.c_str()};
+	auto read_bytes = [](const std::filesystem::path& source)
+	{
+		std::ifstream input(source, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(input), {});
+	};
+	auto bytes = read_bytes(midi);
+	bytes.at(29) = 61; // Release a different key, leaving one held.
+	write_bytes(path, bytes);
+	std::ostringstream warnings;
+	require(run_diagnose_cli(damaged, warnings) == 0 && !warnings.str().contains("Warnings 0"),
+	    "Note pairing warnings should not fail the command.");
+
+	// A tempo event declares two payload bytes but contains three.
+	bytes.resize(22);
+	bytes[21] = 15;
+	bytes.append("\x00\xff\x51\x02\x07\xa1\x20\x00\xb0\x07\x64\x00\xff\x2f\x00", 15);
+	write_bytes(path, bytes);
+	std::ostringstream errors;
+	require(run_diagnose_cli(damaged, errors) == 2 && errors.str().contains("Track 1 | Tick 0 | Byte 0x19 (25)") &&
+	        errors.str().contains("[02]"),
+	    "MIDI errors must report the suspect field and its hex context.");
+	require(read_bytes(path) == bytes, "Diagnostics changed the input MIDI.");
+	const auto copy = midi.parent_path() / "corrected copy.mid";
+	const wchar_t* save[] = {path.c_str(), L"--save-copy", copy.c_str()};
+	const wchar_t* save_clean[] = {midi.c_str(), L"--save-copy", copy.c_str()};
+	std::ostringstream skipped;
+	require(run_diagnose_cli(save_clean, skipped) == 2 && skipped.str().contains("No copy saved") &&
+	        !std::filesystem::exists(copy),
+	    "A clean MIDI should not produce a corrected copy.");
+	std::ostringstream saved;
+	require(run_diagnose_cli(save, saved) == 0 && saved.str().contains("Saved corrected copy"),
+	    "Opt-in CLI correction failed.");
+	auto expected = bytes;
+	expected[25] = 3;
+	require(read_bytes(copy) == expected && read_bytes(path) == bytes,
+	    "CLI correction must only change the length in a separate file.");
+	std::filesystem::remove(copy);
+	bytes.front() = '?';
+	write_bytes(path, bytes);
+	std::ostringstream header;
+	require(run_diagnose_cli(damaged, header) == 2 && header.str().contains("Byte 0x0 (0)"),
+	    "A damaged header must reach diagnostics.");
+	std::ostringstream unsafe;
+	require(run_diagnose_cli(save, unsafe) == 2 && unsafe.str().contains("No copy saved") &&
+	        !std::filesystem::exists(copy),
+	    "An unrepairable MIDI must not produce a copy.");
+	auto reject_args = [&](std::span<const wchar_t* const> args)
+	{
+		try
+		{
+			run_diagnose_cli(args, out);
+			throw std::runtime_error("Invalid --diagnose arguments accepted.");
+		}
+		catch (const std::invalid_argument&)
+		{
+		}
+	};
+	const wchar_t* unknown[] = {path.c_str(), L"--save", copy.c_str()};
+	reject_args({});
+	reject_args(unknown);
+	reject_args(std::span(save).first(2));
 }
 
 void reject(const std::filesystem::path& config, const std::string& text, const char* expected)
 {
 	using namespace safc::imgui_ui;
-	write_config(config, text);
+	write_bytes(config, text);
 	project_session project;
 	bool rejected = false;
 	try
@@ -82,13 +158,14 @@ int main(int argc, char** argv)
 		std::filesystem::create_directories(directory);
 		const auto midi = directory / L"\x041C\x0443\x0437\x044B\x043A\x0430.mid";
 		write_midi(midi);
+		test_diagnostics(midi);
 		const auto config = directory / L"\x043A\x043E\x043D\x0444\x0438\x0433.json";
 		const auto output = directory / "merged";
 		const auto filename = "\"filename\":" + quote(midi);
 		const auto entry = "{" + filename + "}";
 		const auto save = "\"save_to\":" + quote(output);
 
-		write_config(config,
+		write_bytes(config,
 		    "{\"global_ppq_override\":960,\"global_tempo_override\":120,\"global_offset_override\":27," + save +
 		        ",\"files\":[{" + filename +
 		        ",\"ppq_override\":240,\"tempo_override\":90,\"offset\":9007199254740993," +
@@ -113,7 +190,7 @@ int main(int argc, char** argv)
 			require(project.data.save_path == output.wstring() + L".mid",
 			    "Missing extension was not appended exactly once.");
 		}
-		write_config(config,
+		write_bytes(config,
 		    "{\"global_offset\":-3,\"save_to\":" + quote(directory / "already.MID") + ",\"files\":[" + entry + "]}");
 		{
 			project_session project;
@@ -149,7 +226,7 @@ int main(int argc, char** argv)
 		reject(config, std::string("{\"files\":[\"") + char(0xFF) + "\"]}", "UTF-8");
 
 		const auto merge_config = directory / "merge.json";
-		write_config(merge_config,
+		write_bytes(merge_config,
 		    "{" + save + ",\"files\":[{" + filename + ",\"piano_only\":false,\"remove_remnants\":true}]}");
 		require(run_cli(merge_config.wstring(), false) == 0, "CLI production merge failed.");
 		const auto merged = std::filesystem::path(output.wstring() + L".mid");
