@@ -139,22 +139,6 @@ std::shared_ptr<safsyn::Soundfont> load_bank(const std::wstring& path)
 	return bank;
 }
 
-safsyn::PhaseSettings phase_settings_from_preferences(
-	const syncore_preferences& preferences)
-{
-	safsyn::PhaseSettings phase;
-	switch (preferences.phase_mode)
-	{
-	case syncore_phase_mode::coherent:
-		phase.mode = safsyn::PhaseMode::Coherent;
-		break;
-	case syncore_phase_mode::analytic:
-		phase.mode = safsyn::PhaseMode::Analytic;
-		break;
-	}
-	return phase;
-}
-
 std::size_t render_threads_from_preferences(const syncore_preferences& preferences)
 {
 	if (preferences.render_threads != 0)
@@ -2248,7 +2232,7 @@ safsyn::SmfRenderOptions make_audio_options(
 	options.render_threads = render_threads_from_preferences(preferences);
 	options.tail_frames = tail_frames;
 	options.block_frames = preferences.buffer_frames;
-	options.phase = phase_settings_from_preferences(preferences);
+	options.phase = syncore_phase_settings(preferences);
 	options.phase_disk_cache_directory = syncore_phase_disk_cache_directory();
 	options.mastering = mastering_from_preferences(preferences);
 	options.progress_callback = on_audio_progress;
@@ -3032,6 +3016,8 @@ std::string simple_player_video_settings_problem(
 		return "SYNCore cohort ceiling is outside the supported range";
 	if (preferences.render_threads > 64)
 		return "SYNCore thread setting is outside the supported range";
+	if (preferences.phase_strength_percent > 100)
+		return "SYNCore phase strength must be between 0% and 100%";
 	return {};
 }
 

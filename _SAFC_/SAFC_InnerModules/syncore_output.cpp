@@ -77,6 +77,15 @@ struct syncore_output::impl
 };
 
 #ifdef SAFC_WITH_SYNCORE
+safsyn::PhaseSettings syncore_phase_settings(const syncore_preferences& preferences)
+{
+	safsyn::PhaseSettings phase;
+	phase.strength = preferences.phase_strength_percent / 100.0f;
+	phase.mode = preferences.phase_strength_percent == 0
+		? safsyn::PhaseMode::Coherent : safsyn::PhaseMode::Analytic;
+	return phase;
+}
+
 namespace
 {
 std::string narrow_status(const std::wstring& value)
@@ -159,15 +168,7 @@ bool syncore_output::start(const std::wstring& bank_path,
 		options.playback.shed_notes = preferences.shed_quiet_notes;
 		options.playback.mastering.output_gain_db = preferences.output_gain_db;
 		options.playback.mastering.limiter_enabled = preferences.limiter_enabled;
-		switch (preferences.phase_mode)
-		{
-		case syncore_phase_mode::coherent:
-			options.playback.phase.mode = safsyn::PhaseMode::Coherent;
-			break;
-		case syncore_phase_mode::analytic:
-			options.playback.phase.mode = safsyn::PhaseMode::Analytic;
-			break;
-		}
+		options.playback.phase = syncore_phase_settings(preferences);
 		options.playback.phase_disk_cache_directory = syncore_phase_disk_cache_directory();
 		// Publish the session only after start() has created its delivery thread.
 		// A concurrent stop either sees the whole session and cancels it, or runs

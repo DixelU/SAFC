@@ -327,7 +327,10 @@ resources before destroying the graphics context.
 `app/project_model.*` defines the project data shared by the workspace and the CLI. `SAFC_InnerModules/core_support.h` declares common helpers and diagnostics for the MIDI core.
 
 Common application and SYNCore preferences are imported from
-`HKCU\Software\SAFC`. They are written through explicit **Apply and save**
+`HKCU\Software\SAFC`. **Phase decorrelation** uses `SYNCORE_PHASE_STRENGTH_PERCENT`
+and defaults to 100% regardless of the previous `SYNCORE_PHASE_MODE` value.
+A saved 0% selects direct sampling and skips phase preparation.
+Preferences are written through explicit **Apply and save**
 or **Save preferences** actions. **Download updates automatically** is saved
 immediately to the existing `AUTOUPDATECHECK` value, preserving legacy opt-outs.
 Window positions and sizes use Dear ImGui's

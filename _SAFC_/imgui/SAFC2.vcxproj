@@ -34,7 +34,7 @@
     <VcpkgUseMD>false</VcpkgUseMD>
     <VcpkgEnableManifest>false</VcpkgEnableManifest>
     <!-- Explicit dependencies avoid linking every unrelated installed package. -->
-    <VcpkgAutoLink>false</VcpkgAutoLink>
+    <VcpkgAutoLink>true</VcpkgAutoLink>
     <VcpkgApplocalDeps>false</VcpkgApplocalDeps>
     <VcpkgRoot Condition="'$(VcpkgRoot)' == '' and '$(VCPKG_ROOT)' != ''">$(VCPKG_ROOT)</VcpkgRoot>
   </PropertyGroup>
@@ -62,8 +62,6 @@
     <TargetName>SAFC</TargetName>
     <LinkIncremental>false</LinkIncremental>
     <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
-    <SAFC2VcpkgLibraries Condition="'$(Configuration)' == 'Debug'">imguid.lib;glfw3.lib;archive.lib;zstd.lib;zlibd.lib;bz2d.lib;lz4d.lib;lzma.lib</SAFC2VcpkgLibraries>
-    <SAFC2VcpkgLibraries Condition="'$(Configuration)' == 'Release'">imgui.lib;glfw3.lib;archive.lib;zstd.lib;zlib.lib;bz2.lib;lz4.lib;lzma.lib</SAFC2VcpkgLibraries>
     <SYNCorePreprocessorDefinitions Condition="'$(SAFCEnableSYNCore)' == 'true'">SAFC_WITH_SYNCORE=1;</SYNCorePreprocessorDefinitions>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -297,6 +295,14 @@
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.targets" Condition="'$(_ZVcpkgCurrentInstalledDir)' == '' and Exists('$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.targets')" />
   </ImportGroup>
+  <!-- Resolve static zlib after vcpkg.targets selects the triplet and configuration directories. -->
+  <PropertyGroup>
+    <SAFC2VcpkgLibDir>$(_ZVcpkgCurrentInstalledDir)$(_ZVcpkgConfigSubdir)lib\</SAFC2VcpkgLibDir>
+    <SAFC2DebugSuffix Condition="'$(Configuration)' == 'Debug'">d</SAFC2DebugSuffix>
+    <SAFC2ZlibLibrary Condition="Exists('$(SAFC2VcpkgLibDir)zlib$(SAFC2DebugSuffix).lib')">zlib$(SAFC2DebugSuffix).lib</SAFC2ZlibLibrary>
+    <SAFC2ZlibLibrary Condition="Exists('$(SAFC2VcpkgLibDir)libzs$(SAFC2DebugSuffix).lib')">libzs$(SAFC2DebugSuffix).lib</SAFC2ZlibLibrary>
+    <SAFC2VcpkgLibraries>imgui$(SAFC2DebugSuffix).lib;glfw3.lib;archive.lib;zstd.lib;$(SAFC2ZlibLibrary);bz2$(SAFC2DebugSuffix).lib;lz4$(SAFC2DebugSuffix).lib;lzma.lib</SAFC2VcpkgLibraries>
+  </PropertyGroup>
   <Target Name="SAFC2CheckDependencies" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(VcpkgPropsImported)' != 'true' or '$(_ZVcpkgCurrentInstalledDir)' == '' or '$(VcpkgEnabled)' == 'false'" Text="SAFC2 requires vcpkg MSBuild integration. Run vcpkg integrate install, set VCPKG_ROOT, or pass /p:VcpkgRoot=the-vcpkg-directory." />
     <Error Condition="!Exists('$(SAFCRepositoryRoot)utility\include\buffered_block_list.h')" Text="SAFC2 is missing the utility submodule. Run git submodule update --init --recursive." />
@@ -306,6 +312,7 @@
       <_SAFC2RequiredLibrary Include="$(SAFC2VcpkgLibraries)" />
     </ItemGroup>
     <Error Condition="!Exists('$(_ZVcpkgCurrentInstalledDir)include\%(_SAFC2RequiredHeader.Identity)')" Text="Missing vcpkg header %(_SAFC2RequiredHeader.Identity) for $(VcpkgTriplet). Install imgui[glfw-binding,opengl3-binding], glfw3, libarchive, zstd and boost-container for this static triplet." />
-    <Error Condition="!Exists('$(_ZVcpkgCurrentInstalledDir)$(_ZVcpkgConfigSubdir)lib\%(_SAFC2RequiredLibrary.Identity)')" Text="Missing vcpkg library %(_SAFC2RequiredLibrary.Identity) for $(VcpkgTriplet) $(Configuration). Install the matching static Debug and Release dependency libraries." />
+    <Error Condition="'$(SAFC2ZlibLibrary)' == ''" Text="Missing static zlib for $(VcpkgTriplet) $(Configuration). Expected libzs$(SAFC2DebugSuffix).lib or zlib$(SAFC2DebugSuffix).lib in $(SAFC2VcpkgLibDir)." />
+    <Error Condition="!Exists('$(SAFC2VcpkgLibDir)%(_SAFC2RequiredLibrary.Identity)')" Text="Missing vcpkg library %(_SAFC2RequiredLibrary.Identity) for $(VcpkgTriplet) $(Configuration). Install the matching static Debug and Release dependency libraries." />
   </Target>
 </Project>

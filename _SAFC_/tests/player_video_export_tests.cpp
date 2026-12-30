@@ -9,6 +9,7 @@
 #include "../SAFC_InnerModules/playback_event_source.h"
 #include "../SAFC_InnerModules/compressed_midi_event_source.h"
 #include "../SAFC_InnerModules/simple_player.h"
+#include <phase.h>
 
 #include <atomic>
 #include <chrono>
@@ -1331,6 +1332,21 @@ int main(int argc, char** argv)
 	const auto preferences = test_preferences();
 
 	{
+		auto synth = preferences;
+		const auto full = syncore_phase_settings(synth);
+		check(full.mode == safsyn::PhaseMode::Analytic && full.strength == 1.0f,
+			"playback and export default to full analytic phase rotation");
+		synth.phase_strength_percent = 37;
+		const auto partial = syncore_phase_settings(synth);
+		check(partial.mode == safsyn::PhaseMode::Analytic && partial.strength == 0.37f,
+			"playback and export scale the percentage to an analytic strength");
+		synth.phase_strength_percent = 0;
+		const auto off = syncore_phase_settings(synth);
+		check(off.mode == safsyn::PhaseMode::Coherent && off.strength == 0.0f,
+			"zero strength selects the direct sample path");
+	}
+
+	{
 		std::string error;
 		auto prepared = compressed_midi_event_source::open(
 			prepared_midi_path.wstring(), {}, nullptr, error);
@@ -1408,7 +1424,7 @@ int main(int argc, char** argv)
 		progress_capture progress;
 		auto mux_preferences = preferences;
 		mux_preferences.limiter_enabled = true;
-		mux_preferences.phase_mode = syncore_phase_mode::analytic;
+		mux_preferences.phase_strength_percent = 50;
 		auto mux_settings = test_settings(44100, 96);
 		mux_settings.width = 640;
 		mux_settings.height = 360;
@@ -1465,11 +1481,9 @@ int main(int argc, char** argv)
 		write_bytes(output, sentinel);
 		progress_capture progress;
 		progress.cancel_during_preparation = true;
-		auto phase_preferences = preferences;
-		phase_preferences.phase_mode = syncore_phase_mode::analytic;
 		std::atomic_bool cancel{false};
 		const auto result = render_simple_player_video(midi_path.wstring(), output.wstring(),
-			{}, phase_preferences, test_settings(), &cancel, capture_progress, &progress);
+			{}, preferences, test_settings(), &cancel, capture_progress, &progress);
 		check(progress.saw_preparation_start && result.cancelled && !cancel.load() &&
 			read_bytes(output) == sentinel && no_partial_outputs(directory, output),
 			"cancelling at known preparation progress preserves the destination and caller state");

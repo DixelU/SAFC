@@ -69,10 +69,17 @@ to a WinMM-only build when the submodule is absent.
 In the player, select **SYNCore (embedded)** from the output list to use its
 built-in sine instrument. Open **Settings... > SYNCore...** to choose an SF2/SFZ
 bank (which also selects the embedded output), return to the built-in sine, and
-configure sample rate, buffering, cohort limit, render threads, phase mode,
-output gain, the limiter, and overload shedding. These preferences and the bank
-path are restored on the next run. Player playback, editor playback, and editor note audition all
-share the selected output. Video export uses the same SYNCore bank and synthesis
+configure sample rate, buffering, cohort limit, render threads, phase decorrelation,
+output gain, the limiter, and overload shedding.
+
+**Phase decorrelation** starts at **100%**, including after an upgrade from
+either old phase mode. Analytic phase rotation can reduce volume spikes when
+repeated notes overlap. Lower the slider for less rotation, or set it to
+**0%** for direct sampling without phase preparation. Use **Save preferences**
+to keep the percentage and sound bank for future sessions.
+
+Player playback, editor playback, and editor note audition share the selected
+output. Video export uses the same SYNCore bank and synthesis
 preferences; its separate audio rate controls only the encoded audio stream.
 It encodes through the installed Windows Media Foundation encoders: H.264, HEVC,
 or AV1 in MP4 with AAC, ALAC, or FLAC audio, and WMV 9 or VC-1 in WMV with WMA,

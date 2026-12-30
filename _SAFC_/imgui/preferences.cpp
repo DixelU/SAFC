@@ -83,7 +83,8 @@ bool valid_synth_preferences(const syncore_preferences& preferences)
 	return preferences.sample_rate >= minimum_sample_rate && preferences.sample_rate <= maximum_sample_rate &&
 		preferences.buffer_frames >= minimum_buffer_frames && preferences.buffer_frames <= maximum_buffer_frames &&
 		preferences.maximum_cohorts >= minimum_cohorts && preferences.maximum_cohorts <= maximum_cohorts &&
-		preferences.render_threads <= maximum_render_threads && std::isfinite(preferences.output_gain_db) &&
+		preferences.render_threads <= maximum_render_threads && preferences.phase_strength_percent <= 100 &&
+		std::isfinite(preferences.output_gain_db) &&
 		preferences.output_gain_db >= minimum_gain_db && preferences.output_gain_db <= maximum_gain_db;
 }
 
@@ -136,7 +137,8 @@ application_preferences preferences_store::load() const
 	number(L"SYNCORE_BUFFER_FRAMES", p.synth.buffer_frames);
 	number(L"SYNCORE_MAX_COHORTS", p.synth.maximum_cohorts);
 	number(L"SYNCORE_RENDER_THREADS", p.synth.render_threads);
-	number(L"SYNCORE_PHASE_MODE", p.synth.phase_mode);
+	// Ignore SYNCORE_PHASE_MODE so all upgrades start at full strength until a percentage is saved.
+	number(L"SYNCORE_PHASE_STRENGTH_PERCENT", p.synth.phase_strength_percent);
 	number(L"SYNCORE_LIMITER", p.synth.limiter_enabled);
 	number(L"SYNCORE_SHED_NOTES", p.synth.shed_quiet_notes);
 	number(L"PLAYER_RENDER_WIDTH", p.video.width);
@@ -182,7 +184,7 @@ application_preferences preferences_store::load() const
 	p.synth.buffer_frames = std::clamp(p.synth.buffer_frames, minimum_buffer_frames, maximum_buffer_frames);
 	p.synth.maximum_cohorts = std::clamp(p.synth.maximum_cohorts, minimum_cohorts, maximum_cohorts);
 	p.synth.render_threads = std::min(p.synth.render_threads, maximum_render_threads);
-	p.synth.phase_mode = syncore_phase_mode_from_stored(static_cast<std::uint32_t>(p.synth.phase_mode));
+	p.synth.phase_strength_percent = std::min(p.synth.phase_strength_percent, 100u);
 	p.synth.output_gain_db = std::isfinite(p.synth.output_gain_db)
 		? std::clamp(p.synth.output_gain_db, minimum_gain_db, maximum_gain_db)
 		: syncore_preferences{}.output_gain_db;
@@ -211,7 +213,7 @@ void preferences_store::save(const application_preferences& p) const
 	key.SetDwordValue(L"SYNCORE_BUFFER_FRAMES", p.synth.buffer_frames);
 	key.SetDwordValue(L"SYNCORE_MAX_COHORTS", p.synth.maximum_cohorts);
 	key.SetDwordValue(L"SYNCORE_RENDER_THREADS", p.synth.render_threads);
-	key.SetDwordValue(L"SYNCORE_PHASE_MODE", static_cast<std::uint32_t>(p.synth.phase_mode));
+	key.SetDwordValue(L"SYNCORE_PHASE_STRENGTH_PERCENT", p.synth.phase_strength_percent);
 	key.SetDwordValue(L"SYNCORE_LIMITER", p.synth.limiter_enabled);
 	key.SetDwordValue(L"SYNCORE_SHED_NOTES", p.synth.shed_quiet_notes);
 	key.SetStringValue(L"SYNCORE_GAIN_DB", std::to_wstring(p.synth.output_gain_db));

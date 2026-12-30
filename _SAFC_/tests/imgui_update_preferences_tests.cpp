@@ -116,6 +116,7 @@ try
     safc::imgui_ui::preferences_store store;
     require(safc::imgui_ui::application_preferences{}.automatic_updates, "New application preferences enable updates");
     require(store.load().automatic_updates, "Missing legacy registry key enables updates by default");
+    require(store.load().synth.phase_strength_percent == 100, "New users start at full phase strength");
     {
         registry_key key;
         // Existing volatile children let the unmodified production Create() call
@@ -151,7 +152,24 @@ try
             require(store.load().automatic_updates == enabled, "Reload toggled update preference");
         }
 
+        for (DWORD mode : {0u, 1u, 2u, 3u, 4u})
+        {
+            dword(key.value, L"SYNCORE_PHASE_MODE", mode);
+            require(store.load().synth.phase_strength_percent == 100, "Every old phase mode upgrades to full strength");
+        }
         auto preferences = store.load();
+        preferences.synth.phase_strength_percent = 101;
+        require(!safc::imgui_ui::valid_synth_preferences(preferences.synth), "Reject out-of-range phase strength");
+        dword(key.value, L"SYNCORE_PHASE_STRENGTH_PERCENT", 101);
+        require(store.load().synth.phase_strength_percent == 100, "Clamp invalid stored strength");
+        for (const auto percent : {0u, 37u, 100u})
+        {
+            preferences.synth.phase_strength_percent = percent;
+            require(safc::imgui_ui::valid_synth_preferences(preferences.synth), "Accept the whole phase slider range");
+            store.save(preferences);
+            require(store.load().synth.phase_strength_percent == percent, "Saved strength overrides legacy mode on restart");
+        }
+        require(read_dword(key.value, L"SYNCORE_PHASE_MODE") == 4, "Leave the old mode intact for earlier versions");
         require(!preferences.synth.shed_quiet_notes, "Missing SYNCore shedding flag keeps lossless playback");
         preferences.video.width = 1920;
         for (const bool enabled : {false, true})

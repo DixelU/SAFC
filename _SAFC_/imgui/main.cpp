@@ -332,7 +332,7 @@ struct workspace
 	bool test_mode = false;
 	// Font atlas and style are rebuilt between frames when the interface scale changes.
 	float dpi_scale = 1.f, applied_ui_scale = 1.f;
-	ImVec2 player_position{}, player_size{}, limiter_center{};
+	ImVec2 player_position{}, player_size{}, limiter_center{}, phase_min{}, phase_max{};
 
 	workspace(ui::native_dialogs d, bool test)
 		: dialogs(std::move(d)), analysis(dialogs), diagnostics(dialogs), editor(playback, dialogs),
@@ -823,6 +823,17 @@ void draw_synth_settings(workspace& app, const ui::playback_snapshot& status, co
 			app.bank.clear();
 		ImGui::Spacing();
 		ImGui::SeparatorText("Synthesis");
+		constexpr std::uint32_t min_strength = 0, max_strength = 100;
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Phase decorrelation");
+		ImGui::SameLine();
+		ImGui::SetNextItemWidth(-1);
+		ImGui::SliderScalar("##phase_strength", ImGuiDataType_U32, &app.draft.phase_strength_percent,
+			&min_strength, &max_strength, "%u%%", ImGuiSliderFlags_AlwaysClamp);
+		app.phase_min = ImGui::GetItemRectMin();
+		app.phase_max = ImGui::GetItemRectMax();
+		ImGui::SetItemTooltip("Analytic phase rotation can reduce volume spikes when repeated notes overlap.\n"
+							  "0%% plays the original samples and skips phase preparation.");
 		if (ImGui::BeginTable("synth_fields", 2, ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthStretch, 0.52f);
@@ -858,11 +869,6 @@ void draw_synth_settings(workspace& app, const ui::playback_snapshot& status, co
 		ImGui::Checkbox("Shed quiet notes when overloaded", &app.draft.shed_quiet_notes);
 		ImGui::SetItemTooltip("Realtime playback only. When the synth falls behind, the quietest\n"
 							  "notes are dropped so audio keeps up instead of stuttering.");
-		constexpr const char* phases[] = {"Direct sampling", "Analytic"};
-		int phase = app.draft.phase_mode == syncore_phase_mode::analytic ? 1 : 0;
-		ImGui::SetNextItemWidth(-1);
-		if (ImGui::Combo("##phase", &phase, phases, IM_ARRAYSIZE(phases)))
-			app.draft.phase_mode = phase == 1 ? syncore_phase_mode::analytic : syncore_phase_mode::coherent;
 		ImGui::TextDisabled("0 render threads = automatic");
 		ImGui::Spacing();
 		if (ImGui::Button("Apply to next playback", {-1, 0}))
@@ -870,7 +876,7 @@ void draw_synth_settings(workspace& app, const ui::playback_snapshot& status, co
 			const auto& p = app.draft;
 			if (!ui::valid_synth_preferences(p))
 				app.notice = "SYNCore ranges: rate 8000-192000; buffer 256-1048576; cohorts 1-1048576; threads "
-							 "0-64; gain -60 to +12 dB.";
+							 "0-64; gain -60 to +12 dB; phase decorrelation 0-100%.";
 			else
 			{
 				app.playback.configure_synth(app.bank, p);
@@ -1157,6 +1163,7 @@ public:
 		if (clock::now() - started > std::chrono::seconds(25))
 			throw std::runtime_error("ImGui smoke timeout at stage " + std::to_string(stage));
 		auto& io = ImGui::GetIO();
+		const auto phase_y = (app.phase_min.y + app.phase_max.y) * .5f;
 		const auto status = app.playback.snapshot();
 		if (!status.error.empty())
 			throw std::runtime_error(status.error);
@@ -1199,6 +1206,36 @@ public:
 		case 22:
 			if (app.player_size.x > initial_size.x - 30)
 				throw std::runtime_error("Native window resize did not change the piano panel");
+			if (app.draft.phase_strength_percent != 100)
+				throw std::runtime_error("Phase slider did not start at full strength");
+			if (!app.playback.syncore_available())
+			{
+				stage = 27;
+				break;
+			}
+			io.AddMousePosEvent(app.phase_min.x + 2, phase_y);
+			io.AddMouseButtonEvent(0, true);
+			stage = 24;
+			break;
+		case 24:
+			if (app.draft.phase_strength_percent != 0)
+				throw std::runtime_error("Phase slider did not reach zero");
+			io.AddMousePosEvent((app.phase_min.x + app.phase_max.x) * .5f, phase_y);
+			stage = 25;
+			break;
+		case 25:
+			if (app.draft.phase_strength_percent < 49 || app.draft.phase_strength_percent > 51)
+				throw std::runtime_error("Phase slider did not track the midpoint");
+			io.AddMousePosEvent(app.phase_max.x - 2, phase_y);
+			stage = 26;
+			break;
+		case 26:
+			io.AddMouseButtonEvent(0, false);
+			stage = 27;
+			break;
+		case 27:
+			if (app.draft.phase_strength_percent != 100)
+				throw std::runtime_error("Phase slider did not return to full strength");
 			limiter = app.draft.limiter_enabled;
 			io.AddMousePosEvent(app.limiter_center.x, app.limiter_center.y);
 			io.AddMouseButtonEvent(0, true);

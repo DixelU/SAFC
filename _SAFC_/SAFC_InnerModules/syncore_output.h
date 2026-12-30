@@ -8,20 +8,6 @@
 #include <span>
 #include <string>
 
-// Values are persisted as SYNCORE_PHASE_MODE and must stay stable.
-enum class syncore_phase_mode : std::uint32_t
-{
-	coherent = 0,
-	analytic = 2,
-};
-
-// 1, 3 and 4 were retired polarity/FFT decorrelation modes; they continue as
-// analytic. Unknown values fall back to direct sampling.
-inline syncore_phase_mode syncore_phase_mode_from_stored(std::uint32_t value) noexcept
-{
-	return value >= 1 && value <= 4 ? syncore_phase_mode::analytic : syncore_phase_mode::coherent;
-}
-
 // %LOCALAPPDATA%\SAFC\SYNCore\phase-cache: analytic-mode sample quadratures
 // persisted between sessions. Empty when LOCALAPPDATA is unavailable, which
 // disables the disk cache.
@@ -35,7 +21,7 @@ struct syncore_preferences
 	std::uint32_t buffer_frames = 4096;
 	std::uint32_t maximum_cohorts = 4096;
 	std::uint32_t render_threads = 0;
-	syncore_phase_mode phase_mode = syncore_phase_mode::coherent;
+	std::uint32_t phase_strength_percent = 100;
 	double output_gain_db = -12.0;
 	bool limiter_enabled = true;
 	// Realtime playback only: drop the quietest notes instead of falling behind.
@@ -43,6 +29,11 @@ struct syncore_preferences
 
 	bool operator==(const syncore_preferences&) const = default;
 };
+
+#ifdef SAFC_WITH_SYNCORE
+namespace safsyn { struct PhaseSettings; }
+safsyn::PhaseSettings syncore_phase_settings(const syncore_preferences& preferences);
+#endif
 
 struct syncore_runtime_status
 {
