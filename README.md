@@ -11,6 +11,11 @@ And other funky stuff :P
 See the [Dear ImGui workspace guide](./_SAFC_/imgui/README.md) and the [project wiki](https://github.com/DixelU/SAFC/wiki).
 The [SAFC 1.x manual](./LEGACYDOCS.md) documents the original interface.
 
+Open a MIDI in the editor and enable **Playlist** to arrange
+[linked patterns across tracks](./_SAFC_/imgui/README.md#patterns-and-playlist).
+**Save as...** keeps editable clips inside a playable MIDI file.
+**Export MIDI...** creates a flat copy for other tools.
+
 Open **Diagnostics** or select a MIDI in **Project** and click **Diagnose**
 to investigate damaged events without changing the original. See the
 [diagnostics guide](./_SAFC_/imgui/README.md#deep-midi-diagnostics) for

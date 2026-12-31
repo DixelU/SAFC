@@ -2,6 +2,9 @@
 #include <Windows.h>
 
 #include "editor_panel.h"
+#include "editor_playlist.h"
+#include "pattern_compare.h"
+#include "pattern_event_transfer.h"
 #include "meta_event_editor.h"
 #include "folded_theme.h"
 #include "widgets.h"
@@ -131,10 +134,10 @@ std::string note_count(std::size_t count)
 
 ImU32 note_color(unsigned track, unsigned channel, bool selected, bool ghost = false)
 {
-	if (ghost)
-		return IM_COL32(117, 136, 151, 110);
 	if (selected)
 		return IM_COL32(255, 208, 99, 255);
+	if (ghost)
+		return IM_COL32(117, 136, 151, 110);
 	constexpr float track_hue_step = .618034f; // Golden-ratio spacing separates neighboring tracks.
 	constexpr float channel_hue_step = .1031f;
 	constexpr float starting_hue = .51f;
@@ -202,6 +205,15 @@ struct editor_panel::impl
 	native_dialogs dialogs;
 
 	std::shared_ptr<midi_editor> document = std::make_shared<midi_editor>();
+	// While editing a source, document is a private piano roll. The song and
+	// its history stay intact until Apply replaces the shared source.
+	std::shared_ptr<midi_editor> song;
+	playlist_view playlist;
+	pattern_compare comparison;
+	pattern_event_transfer event_transfer;
+	bool show_playlist = false, across_tracks = false, playlist_focused = false;
+	bool confirm_trim = false, trim_export = false;
+	std::uint64_t imported_pattern = 0;
 	std::jthread worker;
 	std::atomic<bool> busy = false;
 	// Loading, saving and tool previews own the document and replace the
@@ -410,11 +422,26 @@ struct editor_panel::impl
 		if (loaded_document)
 		{
 			document = std::move(loaded_document);
+			song.reset();
+			playlist = {};
+			comparison = {};
+			event_transfer = {};
+			if (!document->playlist().mismatches.empty())
+				playlist.select_source(document->playlist().mismatches.begin()->first);
+			show_playlist = !document->playlist().patterns.empty();
+			across_tracks = playlist_focused = false;
+			display_cache_valid = false;
+			tracks_in_view_document = nullptr;
 			meta_editor = {};
 			named_track = -1;
 			draw_channel = -1;
 			draw_length = 0;
 			gesture = gesture_kind::none;
+		}
+		if (imported_pattern)
+		{
+			playlist.select_source(imported_pattern);
+			imported_pattern = 0;
 		}
 
 		if (prepared_source)
@@ -464,6 +491,8 @@ struct editor_panel::impl
 
 			next->on_load_progress = {};
 			completed_status = "Loaded " + utf8(std::filesystem::path(path).filename().wstring());
+			if (!next->playlist_warning().empty())
+				completed_status = next->playlist_warning();
 
 			loaded_document = std::move(next);
 		});
@@ -475,7 +504,7 @@ struct editor_panel::impl
 
 		if (path.empty() || busy)
 			return;
-		if (document->is_modified())
+		if (document->is_modified() || (song && song->is_modified()))
 		{
 			requested_path = std::move(path);
 			ask_discard = true;
@@ -484,10 +513,27 @@ struct editor_panel::impl
 			load(std::move(path));
 	}
 
-	void save(bool export_only)
+	void save(bool export_only, bool confirmed = false)
 	{
+		if (song)
+		{
+			status = "Apply or cancel the pattern edits before saving the song.";
+			return;
+		}
 		if (!dialogs.save_midi || busy || tool != tool_kind::none || !document->is_file_loaded())
 			return;
+		if (!export_only && !document->playlist_conflict().empty())
+		{
+			show_playlist = true;
+			status = "Resolve the highlighted track overlap before saving, or use Export MIDI for a flat copy.";
+			return;
+		}
+		if (!confirmed && document->backbone_trimmed())
+		{
+			confirm_trim = true;
+			trim_export = export_only;
+			return;
+		}
 
 		auto suggested = std::filesystem::path(document->get_filename());
 		suggested.replace_filename(suggested.stem().wstring() + (export_only ? L"-export.mid" : L"-edited.mid"));
@@ -503,7 +549,7 @@ struct editor_panel::impl
 		});
 	}
 
-	void write_document(const std::wstring& path, bool export_only)
+	void write_document(const std::wstring& path, bool export_only, std::uint64_t pattern = 0)
 	{
 		const auto output = std::filesystem::absolute(path);
 
@@ -540,14 +586,152 @@ struct editor_panel::impl
 			}
 		} cleanup_temporary{temporary};
 
-		if (!document->export_current(temporary.wstring()))
-			throw std::runtime_error("Could not write the edited MIDI.");
+		const bool ok = pattern ? document->export_pattern(pattern, temporary.wstring())
+			: document->export_current(temporary.wstring(), !export_only);
+		if (!ok)
+			throw std::runtime_error("Could not write MIDI. Check disk space, track limits and playlist overlaps.");
 
 		if (!MoveFileExW(temporary.c_str(), output.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 			throw std::runtime_error("Could not install edited MIDI: Windows error " + std::to_string(GetLastError()));
 
-		if (!export_only)
+		if (!export_only && !pattern)
 			document->mark_saved();
+	}
+
+	void switch_roll(std::shared_ptr<midi_editor> roll)
+	{
+		finish_gesture(false);
+		document = std::move(roll);
+		pointer_tick.reset();
+		meta_editor = {};
+		draw_channel = named_track = -1;
+		draw_length = 0;
+		lane = lane_kind::velocity;
+		tracks_in_view_document = nullptr;
+		display_cache_valid = false;
+		playlist_focused = false;
+	}
+
+	void playlist_action(playlist_view::action action)
+	{
+		const auto id = playlist.selected_pattern;
+		if (action == playlist_view::action::edit && id)
+		{
+			auto draft = document->edit_pattern(id);
+			song = document;
+			switch_roll(std::move(draft));
+			status = "Notes, controller lanes and meta events use pattern time. Apply updates every linked clip.";
+		}
+		else if (action == playlist_view::action::import_midi && dialogs.open_midi)
+		{
+			const auto path = dialogs.open_midi();
+			if (!path.empty())
+				start_job("Importing pattern...", [this, path, events = playlist.import_events](std::stop_token)
+				{
+					const auto name = utf8(std::filesystem::path(path).stem().wstring());
+					imported_pattern = document->import_pattern(path, name, events);
+					completed_status = "Imported " + name + ". Choose a start tick and click Place.";
+				});
+		}
+		else if (action == playlist_view::action::export_midi && id && dialogs.save_midi)
+		{
+			auto suggested = std::filesystem::path(document->get_filename());
+			suggested.replace_filename(L"pattern-" + std::to_wstring(id) + L".mid");
+			const auto path = dialogs.save_midi(suggested.wstring());
+			if (!path.empty())
+				start_job("Exporting pattern...", [this, path, id](std::stop_token)
+				{
+					write_document(path, true, id);
+					completed_status = "Exported pattern to " + utf8(path);
+				});
+		}
+	}
+
+	void draw_playlist()
+	{
+		playlist_focused = false;
+		if (!show_playlist && !song)
+			return;
+		ImGui::BeginDisabled(tool != tool_kind::none || busy || gesture != gesture_kind::none);
+		try
+		{
+			if (song)
+			{
+				const auto id = playlist.selected_pattern;
+				const auto& list = song->playlist();
+				const auto uses = std::count_if(list.clips.begin(), list.clips.end(),
+					[&](const auto& clip) { return clip.pattern == id; });
+				const bool apply = ImGui::Button("Apply to song");
+				ImGui::SameLine();
+				const bool cancel = ImGui::Button("Cancel pattern edits");
+				ImGui::SameLine();
+				ImGui::Text("Source  |  %s  |  %zu linked clips  |  Play auditions this pattern",
+					list.patterns.at(id).name.c_str(), std::size_t(uses));
+				if (apply || cancel)
+				{
+					if (apply && document->is_modified())
+						song->apply_pattern(id, *document);
+					switch_roll(std::move(song));
+					status = apply ? "Pattern applied to song." : "Pattern edits discarded.";
+				}
+			}
+			else
+			{
+				ImGui::BeginDisabled(!document->has_selection());
+				const bool extract = ImGui::Button("Extract pattern");
+				ImGui::EndDisabled();
+				ImGui::SetItemTooltip("Move selected notes into a pattern. Its first clip keeps their timing.");
+				if (extract)
+				{
+					const auto id = document->extract_pattern(
+						"Pattern " + std::to_string(document->playlist().patterns.size() + 1));
+					playlist.select_source(id, document->playlist().clips.back().id);
+					status = "Selection moved to a linked pattern. Double-click its clip to edit the notes.";
+				}
+				ImGui::SameLine();
+				const auto& list = document->playlist();
+				ImGui::BeginDisabled(list.patterns.size() < 2);
+				const bool compare = ImGui::Button("Compare...");
+				ImGui::EndDisabled();
+				ImGui::SetItemTooltip("Compare a mismatch or any two patterns in the piano roll.");
+				if (compare)
+					comparison.open(*document, playlist.selected_pattern);
+				ImGui::SameLine();
+				ImGui::BeginDisabled(list.patterns.empty());
+				const bool transfer = ImGui::Button("Transfer events...");
+				ImGui::EndDisabled();
+				ImGui::SetItemTooltip("Move or copy controllers, tempo, markers and other events between sources.");
+				if (transfer)
+					event_transfer.open(*document, playlist.selected_pattern, playlist.selected_clip);
+				ImGui::SameLine();
+				if (!list.mismatches.empty())
+					ImGui::TextColored({1.f, .72f, .35f, 1.f}, "%zu pending  |  Compare to review",
+						list.mismatches.size());
+				else
+					ImGui::TextDisabled("Backbone  |  %zu patterns", list.patterns.size());
+			}
+			ImGui::SameLine();
+			if (ImGui::Checkbox("Select across tracks", &across_tracks) && across_tracks)
+				ghosts = true;
+			ImGui::SetItemTooltip("Box select or Ctrl+A across all tracks. Switching tracks keeps the selection.");
+			if (show_playlist && !song)
+			{
+				auto result = playlist_view::action::none;
+				if (ImGui::BeginChild("Pattern playlist", {0, scaled(245.f)},
+					ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY))
+				{
+					playlist_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+					result = playlist.draw(*document, status, snap_ticks());
+				}
+				ImGui::EndChild();
+				playlist_action(result);
+			}
+		}
+		catch (const std::exception& error)
+		{
+			status = error.what();
+		}
+		ImGui::EndDisabled();
 	}
 
 	void play(bool from_view)
@@ -675,7 +859,7 @@ struct editor_panel::impl
 		case gesture_kind::select:
 			document->select_rect(std::min(anchor_tick, current_tick), std::max(anchor_tick, current_tick) + 1,
 				std::uint8_t(std::min(anchor_key, current_key)), std::uint8_t(std::max(anchor_key, current_key)),
-				document->get_active_track(), selection_mode);
+				across_tracks ? midi_editor::all_tracks : document->get_active_track(), selection_mode);
 			break;
 		case gesture_kind::erase:
 		{
@@ -1096,7 +1280,9 @@ struct editor_panel::impl
 		// Esc that has just closed a combo or popup must not also drop the selection.
 		const bool popup_closed = popup_was_open;
 		popup_was_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
-		if (ImGui::IsPopupOpen("Meta events") || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+		if (ImGui::IsPopupOpen("Meta events") || ImGui::IsPopupOpen(pattern_compare::title) ||
+			ImGui::IsPopupOpen(pattern_event_transfer::title) ||
+			!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
 			io.WantTextInput || ImGui::IsAnyItemActive() || blocking())
 			return;
 
@@ -1113,6 +1299,18 @@ struct editor_panel::impl
 		if (tool != tool_kind::none)
 			return;
 
+		if (playlist_focused)
+		{
+			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z))
+				io.KeyShift ? document->redo() : document->undo();
+			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y))
+				document->redo();
+			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false))
+				save(false);
+			if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
+				play(false);
+			return;
+		}
 		// Only undo/redo and moves repeat while held; the other shortcuts act once per press.
 		if (io.KeyCtrl)
 		{
@@ -1135,7 +1333,8 @@ struct editor_panel::impl
 				duplicate_selection();
 			if (ImGui::IsKeyPressed(ImGuiKey_A, false))
 				document->select_rect(
-					0, document->get_total_ticks() + 1, 0, midi_key_max, document->get_active_track());
+					0, document->get_total_ticks() + 1, 0, midi_key_max,
+					across_tracks ? midi_editor::all_tracks : document->get_active_track());
 			if (ImGui::IsKeyPressed(ImGuiKey_D, false))
 				deselect();
 			if (ImGui::IsKeyPressed(ImGuiKey_G, false))
@@ -1151,7 +1350,7 @@ struct editor_panel::impl
 		}
 		else if (io.KeyAlt)
 		{
-			if (ImGui::IsKeyPressed(ImGuiKey_V, false))
+			if (!across_tracks && ImGui::IsKeyPressed(ImGuiKey_V, false))
 				ghosts = !ghosts;
 			if (ImGui::IsKeyPressed(ImGuiKey_C, false))
 				document->change_channel_selected(std::uint8_t(channel()));
@@ -1202,17 +1401,23 @@ struct editor_panel::impl
 	{
 		const bool loaded = document->is_file_loaded();
 		ImGui::BeginDisabled(tool != tool_kind::none);
+		ImGui::BeginDisabled(bool(song));
 		if (ImGui::Button("Open MIDI...") && dialogs.open_midi)
 			request_load(dialogs.open_midi());
+		ImGui::EndDisabled();
 
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!loaded || busy);
+		ImGui::BeginDisabled(bool(song));
 		if (ImGui::Button("Save as..."))
 			save(false);
+		ImGui::SetItemTooltip("Save playable MIDI with linked patterns and playlist metadata.");
 
 		ImGui::SameLine();
 		if (ImGui::Button("Export MIDI..."))
 			save(true);
+		ImGui::SetItemTooltip("Export the song as plain MIDI without pattern metadata.");
+		ImGui::EndDisabled();
 
 		ImGui::SameLine();
 		if (ImGui::Button("Play"))
@@ -1229,7 +1434,8 @@ struct editor_panel::impl
 			finish_gesture(false);
 			meta_editor.open(*document);
 		}
-		help_tip("List, add, edit or delete MIDI meta events by track and tick.");
+		help_tip(song ? "Edit this source's meta events in pattern ticks." :
+			"Edit Backbone meta events. Open the source to edit pattern events.");
 		ImGui::EndDisabled();
 
 		ImGui::EndDisabled();
@@ -1246,6 +1452,23 @@ struct editor_panel::impl
 
 		if (blocking() || !loaded)
 			return;
+
+		if (!song)
+		{
+			if (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x -
+				ImGui::GetItemRectMax().x > scaled(110.f))
+				ImGui::SameLine();
+			ImGui::BeginDisabled(tool != tool_kind::none || gesture != gesture_kind::none);
+			if (ImGui::Checkbox("Playlist", &show_playlist) && !show_playlist)
+				across_tracks = false;
+			ImGui::EndDisabled();
+			ImGui::SetItemTooltip("Arrange patterns, extract selected notes across tracks and edit the Backbone.");
+			if (!show_playlist && !document->playlist_conflict().empty())
+			{
+				ImGui::SameLine();
+				ImGui::TextColored({1.f, .72f, .35f, 1.f}, "Track overlap");
+			}
+		}
 
 		ImGui::BeginDisabled(tool != tool_kind::none);
 		ImGui::BeginDisabled(!document->can_undo());
@@ -1388,7 +1611,7 @@ struct editor_panel::impl
 			if (literal_selectable("##track", text, id == active))
 			{
 				finish_gesture(false);
-				document->set_active_track(id);
+				document->set_active_track(id, across_tracks);
 			}
 			if (visible && ImGui::IsItemVisible())
 				ImGui::GetWindowDrawList()->AddCircleFilled(
@@ -1409,12 +1632,22 @@ struct editor_panel::impl
 			track_name = original_track_name;
 		}
 
+		if (across_tracks)
+		{
+			ImGui::BeginDisabled(!document->has_selection());
+			if (ImGui::Button("Move to this track"))
+				document->move_selection_to_track(current);
+			ImGui::EndDisabled();
+			ImGui::SetItemTooltip("Assign the selected notes to this MIDI track, keeping channels and ticks.");
+		}
+		ImGui::BeginDisabled(bool(song));
 		ImGui::SetNextItemWidth(-1);
 		const bool entered = ImGui::InputText("##Track name", &track_name, ImGuiInputTextFlags_EnterReturnsTrue);
 		if ((entered || ImGui::IsItemDeactivatedAfterEdit()) && original_track_name != track_name)
 			document->set_track_name(current, track_name);
 
 		help_tip("Track name; press Enter or leave the field to save the name into the MIDI.");
+		ImGui::EndDisabled();
 
 		ImGui::TextUnformatted("DRAW CHANNEL");
 		if (ImGui::Selectable("Follow track", draw_channel < 0))
@@ -1461,7 +1694,9 @@ struct editor_panel::impl
 				document->stretch_selected_notes(scale_percent / 100., begin);
 		}
 
+		ImGui::BeginDisabled(across_tracks);
 		ImGui::Checkbox("Ghost tracks", &ghosts);
+		ImGui::EndDisabled();
 		ImGui::Checkbox("Controller lane", &show_lane);
 	}
 
@@ -1840,6 +2075,8 @@ struct editor_panel::impl
 						if (dedup_rows && last_slot[key] >= 0 && last_x0[key] == x0 && last_x1[key] == x1)
 						{
 							auto& slot = ghost_batch[std::size_t(last_slot[key])];
+							if (selected)
+								slot.color = note_color(value.track_index, value.channel, true);
 							++slot.repeats;
 							slot.border = border;
 							continue;
@@ -1847,7 +2084,8 @@ struct editor_panel::impl
 						last_x0[key] = x0;
 						last_x1[key] = x1;
 						last_slot[key] = int(ghost_batch.size());
-						ghost_batch.push_back({x0, row_y0[key], x1, row_y1[key], IM_COL32(117, 136, 151, 110), border, 1});
+						ghost_batch.push_back({x0, row_y0[key], x1, row_y1[key],
+							note_color(value.track_index, value.channel, selected, true), border, 1});
 					}
 					for (auto& quad : ghost_batch)
 					{
@@ -1858,7 +2096,8 @@ struct editor_panel::impl
 							return std::uint32_t(std::lround(
 								255. * (1. - std::pow(1. - base, double(repeats)))));
 						};
-						quad.color = IM_COL32(117, 136, 151, compound(110. / 255., quad.repeats));
+						if (quad.color == IM_COL32(117, 136, 151, 110))
+							quad.color = IM_COL32(117, 136, 151, compound(110. / 255., quad.repeats));
 						if (quad.border)
 							quad.border = IM_COL32(5, 17, 28, compound(155. / 255., quad.repeats));
 					}
@@ -2406,7 +2645,7 @@ struct editor_panel::impl
 				ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Right) &&
 				note_under_pointer(view, mouse, midi_editor::all_tracks, hit))
 			{
-				document->set_active_track(hit.track_index);
+				document->set_active_track(hit.track_index, across_tracks);
 				status = "Switched to " + document->get_track_label(hit.track_index) + ".";
 			}
 			else
@@ -2764,6 +3003,11 @@ struct editor_panel::impl
 
 	void draw_document()
 	{
+		if (blocking())
+			return;
+		draw_playlist();
+		if (blocking())
+			return;
 		shortcuts();
 		if (blocking())
 			return;
@@ -2960,7 +3204,15 @@ struct editor_panel::impl
 				if (loaded)
 				{
 					draw_document();
-					meta_editor.draw(*document);
+					if (!blocking())
+					{
+						meta_editor.draw(*document);
+						if (!song)
+						{
+							comparison.draw(*document, status);
+							event_transfer.draw(*document, status);
+						}
+					}
 				}
 				else
 				{
@@ -2968,6 +3220,26 @@ struct editor_panel::impl
 						"Open a MIDI file to begin. Unsaved edits can play and render through the shared player.");
 					draw_help();
 				}
+			}
+			if (confirm_trim)
+			{
+				ImGui::OpenPopup("Bake Backbone trim?");
+				confirm_trim = false;
+			}
+			if (ImGui::BeginPopupModal("Bake Backbone trim?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+			{
+				ImGui::TextUnformatted("Only the visible Backbone slice will be written.\n"
+					"Trimmed Backbone notes cannot be restored from this MIDI.\n"
+					"Backbone events stay at their song ticks.");
+				if (ImGui::Button("Write trimmed MIDI"))
+				{
+					ImGui::CloseCurrentPopup();
+					save(trim_export, true);
+				}
+				ImGui::SameLine();
+				if (ImGui::Button("Cancel"))
+					ImGui::CloseCurrentPopup();
+				ImGui::EndPopup();
 			}
 			if (ask_discard)
 			{
@@ -3056,7 +3328,7 @@ void editor_panel::shutdown()
 }
 bool editor_panel::has_unsaved_changes() const
 {
-	return impl_->document->is_modified();
+	return impl_->document->is_modified() || (impl_->song && impl_->song->is_modified());
 }
 bool editor_panel::busy() const
 {

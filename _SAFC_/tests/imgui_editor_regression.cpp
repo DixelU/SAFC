@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -589,6 +591,10 @@ int main()
             key(ImGuiKey_A, true);
             io.AddInputCharactersUTF8(value);
             frame(); frame();
+            // Commit the scalar before activating another widget by ID.
+            // Enter inside the multiline payload would insert a newline.
+            if (std::strcmp(label, "##payload") != 0)
+                key(ImGuiKey_Enter, false);
         };
         activate(meta->GetID("New event"));
         choose_type("Time signature");
@@ -623,11 +629,186 @@ int main()
             "Native key signature was not saved.");
         require(std::count(events.begin(), events.end(), event{0, 0x7E, {0, 0x80, 0xFF}}) == 1,
             "Native hex type or binary payload was not saved.");
+        const auto original_notes = saved->get_note_count();
+        saved.reset();
+
+        // Exercise actual playlist widgets, including the change of document
+        // while a shared source is being edited and the return to the song.
+        activate(editor_content->GetID("Playlist"));
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_A, true);
+        activate(editor_content->GetID("Extract pattern"));
+        ImGuiWindow* playlist = nullptr;
+        for (auto* window : ImGui::GetCurrentContext()->Windows)
+            if (window->Active && std::strstr(window->Name, "Pattern playlist") &&
+                window->ParentWindow == editor_content)
+                playlist = window;
+        require(playlist, "Extract did not open the playlist.");
+        const auto playlist_id = [&](const char* label)
+        {
+            return ImHashStr(label, 0, playlist->GetID("Playlist"));
+        };
+        for (const char* label : {"New pattern", "Place", "Edit notes", "Duplicate", "Make unique", "Properties"})
+            probe(playlist_id(label), label);
+        activate(playlist_id("Duplicate"));
+        activate(playlist_id("Edit notes"));
+        probe(editor_content->GetID("Apply to song"), "Apply to song");
+        key(ImGuiKey_A, true);
+        key(ImGuiKey_UpArrow, false);
+        activate(editor_content->GetID("Apply to song"));
+        saved = save();
+        require(saved->playlist_warning().empty() && saved->playlist().patterns.size() == 1 &&
+            saved->playlist().clips.size() == 3 && saved->get_note_count() == 0,
+            "Native playlist did not save one linked phrase across tracks.");
+        const auto& phrase = *saved->playlist().patterns.begin()->second.notes;
+        require(phrase.size() == original_notes &&
+            std::any_of(phrase.begin(), phrase.end(), [&](const auto& n)
+            { return n.track_index == ghost->track_index && n.key == ghost->key + 1; }),
+            "Linked pattern edit lost a ghost-track note or its transposition.");
+        const auto second_start = saved->playlist().clips.back().start;
+        saved.reset();
+
+        // Pan-free initial playlist view covers sixteen quarter notes. Drag
+        // the second clip and trim its left edge on the same snap grid.
+        ImGuiWindow* lanes = nullptr;
+        for (auto* window : ImGui::GetCurrentContext()->Windows)
+            if (window->Active && window->ParentWindow == playlist && std::strstr(window->Name, "Lanes"))
+                lanes = window;
+        require(lanes, "Missing playlist timeline.");
+        const auto left = lanes->DC.CursorStartPos.x + scaled(155.f);
+        const float row = lanes->DC.CursorStartPos.y + 1.5f * (ImGui::GetTextLineHeight() + scaled(13.f));
+        const float per_tick = (lanes->WorkRect.Max.x - left) / (16.f * 480);
+        const auto move_x = left + (second_start + 240) * per_tick;
+        drag({move_x, row}, {move_x + 480 * per_tick, row});
+        saved = save();
+        const auto moved_start = saved->playlist().clips.back().start;
+        require(moved_start > second_start && saved->playlist().clips.back().offset == 0,
+            "Native playlist drag failed to move the linked clip.");
+        saved.reset();
+        settle();
+        const auto trim_x = left + moved_start * per_tick + 2;
+        drag({trim_x, row}, {trim_x + 240 * per_tick, row});
+        saved = save();
+        const auto& trimmed = saved->playlist().clips.back();
+        require(trimmed.offset > 0 && trimmed.start == moved_start + trimmed.offset &&
+            saved->playlist().patterns.size() == 1, "Left trim lost its source offset or broke the link.");
+        saved.reset();
+
+        // Two independent sources with one velocity change in view and one
+        // above the filter. Their names also exercise literal ImGui delimiters.
+        const auto comparison_fixture = directory / L"editor-compare.mid";
+        auto fixture = std::make_unique<midi_editor>();
+        require(fixture->load_file((directory / L"editor-input.mid").wstring()), "Missing comparison fixture.");
+        const auto original = fixture->create_pattern("Original##A###same", 1920);
+        const auto variant = fixture->create_pattern("Variant##B###same", 1920);
+        for (auto id : {original, variant})
+        {
+            auto draft = fixture->edit_pattern(id);
+            draft->insert_note(120, 300, 60, id == original ? 80 : 105, 0, 0);
+            draft->insert_note(720, 960, 76, id == original ? 75 : 95, 1, 256);
+            fixture->apply_pattern(id, *draft);
+            fixture->place_pattern(id, id == original ? 1920 : 3840);
+        }
+        const auto song_events = fixture->pattern_events(0);
+        require(!song_events.empty() && fixture->save_file(comparison_fixture.wstring()),
+            "Could not write comparison and transfer fixture.");
+        // Simulate an external editor changing the velocity of only the
+        // cropped repeat. It contains one note, centred in the slice.
+        const auto mismatch_fixture = directory / L"editor-mismatch.mid";
+        fixture->remove_pattern(variant);
+        fixture->update_clip(fixture->place_pattern(original, 3840), 3840, 60, 360);
+        require(fixture->export_current(mismatch_fixture.wstring()), "Could not write a cropped repeat.");
+        {
+            std::fstream file(mismatch_fixture, std::ios::binary | std::ios::in | std::ios::out);
+            const std::vector<unsigned char> data(std::istreambuf_iterator<char>(file), {});
+            const std::vector<unsigned char> attack{0x90,60,80};
+            const auto it = std::find_end(data.begin(), data.end(), attack.begin(), attack.end());
+            require(it != data.end(), "Missing cropped note.");
+            file.seekp(it - data.begin() + 2);
+            file.put(97);
+            require(file.good(), "Could not change the cropped repeat.");
+        }
+        fixture.reset();
+        load_fixture(comparison_fixture);
+        activate(editor_content->GetID("Compare..."));
+        auto* compare = ImGui::FindWindowByName("Compare patterns");
+        require(compare && compare->WasActive, "Pattern comparison did not open.");
+        for (const char* label : {"Take visible", "Keep visible", "Reset choices", "Preview result"})
+            probe(compare->GetID(label), label);
+        activate(compare->GetID("##High"));
+        key(ImGuiKey_A, true);
+        io.AddInputCharactersUTF8("65");
+        frame(); frame();
+        key(ImGuiKey_Enter, false);
+        activate(compare->GetID("Take visible"));
+        activate(compare->GetID("Preview result"));
+        activate(compare->GetID("Merge selected"));
+        require(!compare->Active && editor.has_unsaved_changes(), "Selective pattern merge did not commit.");
+        saved = save();
+        const auto& merged = *saved->playlist().patterns.at(original).notes;
+        const auto& separate = *saved->playlist().patterns.at(variant).notes;
+        require(merged.size() == 2 && merged[0].velocity == 105 && merged[1].velocity == 75 &&
+            separate.size() == 2 && separate[0].velocity == 105 && separate[1].velocity == 95 &&
+            saved->playlist().clips.back().pattern == variant,
+            "Take visible changed a filtered-out key or relinked the independent variant.");
+        saved.reset();
+
+        // Transfer defaults to Backbone -> first pattern. Map the original
+        // song ticks directly, including the pan message on track 256.
+        activate(editor_content->GetID("Transfer events..."));
+        auto* transfer = ImGui::FindWindowByName("Transfer events");
+        require(transfer && transfer->WasActive, "Pattern event transfer did not open.");
+        activate(transfer->GetID("Same ticks"));
+        activate(transfer->GetID("Select filtered"));
+        activate(transfer->GetID("Copy"));
+        activate(transfer->GetID("Copy selected"));
+        require(!transfer->Active && editor.has_unsaved_changes(), "Copy selected events did not commit.");
+        saved = save();
+        require(saved->pattern_events(0) == song_events && saved->pattern_events(original) == song_events &&
+            saved->pattern_events(variant).empty(), "Native event copy changed the source, timing or destination.");
+        saved.reset();
+        key(ImGuiKey_Z, true);
+        saved = save();
+        require(saved->pattern_events(original).empty() && saved->pattern_events(0) == song_events &&
+            saved->playlist().patterns.at(original).notes->front().velocity == 105,
+            "Undo of the event transfer did not preserve the selective merge.");
+        saved.reset();
+        key(ImGuiKey_Z, true);
+        saved = save();
+        require(saved->playlist().patterns.at(original).notes->front().velocity == 80,
+            "The comparison merge was not one song undo step.");
+        saved.reset();
+
+        load_fixture(mismatch_fixture);
+        activate(editor_content->GetID("Compare..."));
+        activate(compare->GetID("Keep separate"));
+        saved = save();
+        require(saved->playlist().mismatches.empty() && saved->playlist().patterns.size() == 2 &&
+            saved->playlist().clips.back().pattern != original,
+            "Keep separate did not dismiss a pending review.");
+        saved.reset();
+        key(ImGuiKey_Z, true);
+        activate(editor_content->GetID("Compare..."));
+        probe(compare->GetID("##Difference roll"), "Difference roll");
+        // Box-select the middle of the fitted roll, including the only change.
+        const auto point = [&](float x, float y)
+        {
+            return ImVec2(compare->Pos.x + compare->Size.x * x, compare->Pos.y + compare->Size.y * y);
+        };
+        drag(point(.4f, .45f), point(.6f, .75f));
+        activate(compare->GetID("Relink variant clips"));
+        activate(compare->GetID("Merge selected"));
+        saved = save();
+        const auto& relinked = saved->playlist().clips.back();
+        require(saved->playlist().patterns.size() == 1 && saved->playlist().mismatches.empty() &&
+            relinked.pattern == original && relinked.offset == 60 && relinked.length == 360 &&
+            saved->playlist().patterns.at(original).notes->front().velocity == 97,
+            "Drag selection or relink failed to merge a cropped mismatch.");
         saved.reset();
 
         editor.shutdown();
         playback.shutdown();
-        std::cout << "Native ImGui swept erase, ghost double right-click, split, draw, move, keyboard undo/redo/delete, Esc and right-click deselect, atomic Save, meta events, stable track IDs, four tool ID audits and silent transport passed.\n";
+        std::cout << "Native ImGui swept erase, ghost double right-click, split, draw, move, keyboard undo/redo/delete, Esc and right-click deselect, atomic Save, meta events, linked patterns, pattern comparison, event transfer, stable track IDs, four tool ID audits and silent transport passed.\n";
         return 0;
     }
     catch (const std::exception& error)

@@ -402,8 +402,10 @@ void meta_event_editor::draw(midi_editor& document)
 				    rows.begin(), rows.end(), value.tick, [](auto t, const event& e) { return t < e.tick; });
 				next = int(end - rows.begin()) - (!adding && rows[selected].tick < value.tick);
 			}
-			document.edit_meta_event(track, row, std::move(value));
-			refresh(document, next);
+			if (document.edit_meta_event(track, row, std::move(value)))
+				refresh(document, next);
+			else if (document.is_pattern_draft())
+				error = "No change. Track names and SAFC records belong to the song.";
 		}
 	}
 	ImGui::SameLine();

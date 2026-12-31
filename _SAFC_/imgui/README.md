@@ -120,7 +120,7 @@ short flag instead of a dot.
 | --- | --- |
 | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
 | Ctrl+C / X / V / B | Copy / cut / paste at the pointer / duplicate after the selection |
-| Ctrl+A / Ctrl+D | Select active track / deselect |
+| Ctrl+A / Ctrl+D | Select the active track (all tracks with **Select across tracks**) / deselect |
 | Shift+C / Alt+C | Select draw channel / assign it to selection |
 | Arrow keys | Move by grid step or semitone, stopping at the score and key-range edges |
 | Ctrl+Up / Ctrl+Down | Transpose by an octave when the whole selection fits |
@@ -141,6 +141,72 @@ commit on release. Save writes to a temporary sibling and replaces the selected
 output only after successful export; a failed replacement keeps the old output
 and leaves the document marked modified. Export MIDI leaves the modified flag
 unchanged. Choose an output different from the currently memory-mapped source.
+
+### Patterns and playlist
+
+Open a MIDI and enable **Playlist**. The **Backbone** roll holds notes outside
+patterns. Each pattern can contain notes and other events across multiple MIDI
+tracks. Each clip plays a slice of that source in the song.
+
+1. Enable **Select across tracks**, box-select notes in the roll and click
+   **Extract pattern**. The first clip keeps their original timing. Alternatively,
+   **New pattern** creates an empty source. **Import MIDI** scales notes to the
+   song's PPQN. Check **Include events** before importing to bring in controllers
+   and other events too. Click an empty spot on the source's row and choose
+   **Place** to insert a clip there.
+2. **Duplicate** appends a linked copy. Drag a clip to move it or drag either
+   edge to trim it. Hold Alt to bypass snap. For precise edits, enter the song
+   **Start**, source **Offset** and **Length** in ticks, then click **Apply**.
+   A length of zero plays to the source end.
+3. Double-click a clip to edit and audition its source. **Apply to song** updates
+   every linked clip. Choose **Make unique** before editing just one occurrence.
+   **Properties** changes the source name and length.
+
+Clips reserve their full time range on every track with source notes, including
+rests. If another clip or a Backbone note overlaps, move or trim a clip, select
+notes and use **Move to this track** with cross-track selection enabled, or
+choose **Route to new tracks**. This last option preserves MIDI channels.
+
+**Save as...** stores the playlist in a playable MIDI once track overlaps are resolved.
+**Export MIDI...** writes a flat song. **Export pattern** writes the full source
+as a standalone MIDI. Both song outputs bake in Backbone placement and discard
+trimmed Backbone notes. Backbone events stay at their song ticks. See the
+[MIDI pattern format](../SAFC_InnerModules/MIDI_PATTERNS.md)
+for storage and recovery details.
+
+#### Transfer events
+
+**Extract pattern** moves only notes. Use **Transfer events...** to move or copy
+controllers, tempo changes, markers and other events between Backbone and
+patterns or between two patterns. **Align clips** matches song time using the
+chosen clips. **Align variant** maps a pending pair to the original slice,
+as in the comparison roll. **Same ticks** keeps the numeric tick positions. Filter by type,
+track or tick range, then select individual rows or **Select filtered**.
+Check the **Plays** count before **Move selected** or **Copy selected**. Each
+destination clip repeats events inside its slice. Tempo changes affect the
+whole song. Track names stay with their MIDI tracks.
+
+#### Compare patterns
+
+When linked copies disagree on load, SAFC preserves the differing clip as a
+variant. Pending reviews survive **Save as...**. Open **Compare...** and
+choose a pending pair or any two patterns. For a cropped repeat, the roll
+shows only the corresponding slice of the original.
+
+Grey notes match. Amber shows the original and teal shows the variant.
+Taking a teal-only note adds it. Taking an amber-only note removes it.
+Notes with the same start, track, channel and pitch can change length or
+velocity in one step. Hover for details. Click a change to toggle it or
+choose among stacked notes. Drag to take changes or Alt-drag to keep originals.
+**Take visible** respects the track, key and tick filters. Check **Preview result**
+before **Merge selected** updates all clips linked to the original.
+
+The variant stays independent unless you check **Relink variant clips**, which
+redirects its clips to the original and removes the variant. Non-note events
+must match before relinking. **Keep separate** dismisses a pending comparison
+without changing either pattern. Merging without relinking keeps a pending
+review open until you choose **Keep separate** or relink. Song Undo reverses
+a merge, a decision to keep both versions, or an event transfer.
 
 ![MIDI analysis in folded ImGui panels](analysis.png)
 
@@ -357,14 +423,15 @@ Build the default test targets, then run:
 
 ```powershell
 cmake --build build/imgui
-ctest --test-dir build/imgui -R '^safc-(imgui-|visual-algorithms)' --output-on-failure
+ctest --test-dir build/imgui -R '^safc-(imgui-|midi-patterns|visual-algorithms)' --output-on-failure
 ```
 
 | CTest name | Coverage |
 | --- | --- |
 | `safc-imgui-smoke` | Hidden OpenGL workspace, transport/input and screenshot capture |
 | `safc-imgui-workflows` | Project/editor/analysis workflow integration and workspace capture |
-| `safc-imgui-editor` | Owned load, note/controller gestures, tools, save/reload, destination preservation, real ImGui input, stable track IDs, expanded tool/combo ID checks and silent playback |
+| `safc-imgui-editor` | Owned load, note/controller gestures, tools, save/reload, destination preservation, real ImGui input, selective pattern merges, event transfers, stable track IDs, expanded tool/combo ID checks and silent playback |
+| `safc-midi-patterns` | Cross-track extraction, linked slices, comparison, event ownership, save and reload, Backbone trims and oversized track splitting |
 | `safc-imgui-analysis` | Tempo integration, graph peaks, exact CSV/ATRAW exports, native map rendering, graph/checkbox ID isolation and clicks, cancellation and invalid input |
 | `safc-imgui-widget-ids` | Conflict-detector negative control, duplicate names, literal `##`/`###` labels, multiline rows, native selection, folded window maximize/restore and per-file property IDs |
 | `safc-imgui-mapping-ids` | All map windows, extended keyboard banks, numeric step buttons, expanded points, segment mode and disabled branches |
@@ -397,8 +464,9 @@ the production HTTPS metadata request without downloading or running an asset.
 The preference regression redirects HKCU only inside its test process and cleans
 up its private volatile subtree, leaving the real SAFC preferences untouched.
 
-The editor retains the existing domain's format-1 save reconstruction and
-255-processed-track limit. Captured non-note events are retained, but original
+The editor writes format-1 MIDI with up to 65,535 physical tracks. Extra tracks
+created by conflict resolution or oversized track splitting count toward this
+limit. Captured non-note events are retained, but original
 binary event layout/running-status formatting is not preserved. SMPTE division
 is not represented as native SMPTE editor timing. Loading, tool transforms,
 playback snapshot creation, and saving can still require substantial memory for

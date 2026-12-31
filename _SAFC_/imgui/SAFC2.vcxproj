@@ -233,6 +233,14 @@
     <ClInclude Include="diagnostics_panel.h" />
     <ClInclude Include="cli.h" />
     <ClInclude Include="editor_panel.h" />
+    <ClInclude Include="editor_playlist.h" />
+    <ClInclude Include="pattern_compare.h" />
+    <ClInclude Include="pattern_event_transfer.h" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_events.inl" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_comparison.inl" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_patterns.inl" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_codec.inl" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_track_writer.inl" />
     <ClInclude Include="meta_event_editor.h" />
     <ClInclude Include="folded_theme.h" />
     <ClInclude Include="birthday_notification.h" />

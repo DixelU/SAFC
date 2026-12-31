@@ -90,6 +90,8 @@ bool midi_editor::edit_meta_event(
 		raw_event event{tick, {0xFF, type}};
 		single_midi_processor_2::push_vlv(std::uint32_t(data.size()), event.bytes);
 		event.bytes.insert(event.bytes.end(), data.begin(), data.end());
+		if (pattern_draft && !transferable_event(event))
+			return false;
 		std::size_t index = events.size();
 		if (op->before && op->before->event.tick == tick)
 		{

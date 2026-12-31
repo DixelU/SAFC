@@ -20,6 +20,8 @@
 #include <set>
 #include <queue>
 #include <span>
+#include <stdexcept>
+#include <tuple>
 
 #include <memory_mapped_file_reader.h>
 #include <immintrin.h>
@@ -121,6 +123,59 @@ struct midi_editor
 	};
 
 	static constexpr std::uint16_t all_tracks = 0xFFFF;
+
+	struct pattern_event
+	{
+		std::uint16_t track;
+		tick_type tick;
+		std::vector<base_type> bytes; // Complete normalized event without delta time.
+		bool operator==(const pattern_event&) const = default;
+	};
+
+	// Pattern sources are immutable between edits. Linked clips and history
+	// snapshots share even a very large source without copying its notes.
+	struct pattern_source
+	{
+		std::uint64_t id;
+		std::string name;
+		tick_type length;
+		std::shared_ptr<const std::vector<piano_note>> notes;
+		std::shared_ptr<const std::vector<pattern_event>> events =
+			std::make_shared<const std::vector<pattern_event>>();
+	};
+	struct pattern_clip
+	{
+		std::uint64_t id, pattern;
+		tick_type start, offset, length; // zero length follows the source end
+		std::map<std::uint16_t, std::uint16_t> routes;
+	};
+	struct pattern_mismatch
+	{
+		std::uint64_t original;
+		tick_type offset;
+		bool follows_end;
+	};
+	struct pattern_playlist
+	{
+		std::map<std::uint64_t, pattern_source> patterns;
+		std::vector<pattern_clip> clips{{0, 0, 0, 0, 0, {}}}; // permanent Backbone
+		std::map<std::uint64_t, pattern_mismatch> mismatches; // keyed by independent variant
+	};
+
+	struct pattern_difference
+	{
+		std::optional<piano_note> original, variant;
+		bool shared;
+		std::size_t original_index; // Identity even for identical stacked notes.
+	};
+	struct pattern_comparison
+	{
+		std::uint64_t original, variant;
+		tick_type offset, length;
+		std::vector<pattern_difference> rows;
+		bool events_match;
+		std::uint64_t revision;
+	};
 
 	/**
 	 * How a selection gesture combines with the current note set:
@@ -1159,6 +1214,14 @@ private:
 		std::vector<base_type> bytes;
 	};
 	std::map<std::uint16_t, std::vector<raw_event>> raw_track_events;
+	pattern_playlist arrangement;
+	std::uint64_t playlist_revision = 0;
+	bool pattern_draft = false;
+	std::string pattern_warning;
+	tick_type loaded_end_tick = 0;
+	std::uint64_t next_pattern_id = 1, next_clip_id = 1;
+	mutable std::optional<std::uint64_t> checked_playlist_generation;
+	mutable std::string cached_conflict;
 
 	struct meta_change_op : edit_operation
 	{
@@ -1460,6 +1523,13 @@ public:
 		tracks.clear();
 		tempo_events.clear();
 		raw_track_events.clear();
+		arrangement = {};
+		++playlist_revision;
+		pattern_draft = false;
+		pattern_warning.clear();
+		loaded_end_tick = 0;
+		checked_playlist_generation.reset();
+		next_pattern_id = next_clip_id = 1;
 		undo_stack.clear();
 		redo_stack.clear();
 		tool_preview.reset();
@@ -1501,14 +1571,26 @@ public:
 		while (ptr < end && track_index < 0xFFFF)
 		{
 			if (!parse_track_mmap(ptr, end, track_index++))
-				break;
+				return false;
 		}
 
 		// The final sorts can take a moment too on huge files; signal parse done
 		if (on_load_progress)
 			on_load_progress(size, size);
 
-		sort_tempo_events();
+		rejoin_split_tracks();
+		if (pattern_warning.empty())
+			decode_pattern_tags();
+		for (const auto& [id, source] : arrangement.patterns)
+			next_pattern_id = std::max(next_pattern_id, id + 1);
+		for (const auto& clip : arrangement.clips)
+			next_clip_id = std::max(next_clip_id, clip.id + 1);
+		// A successful decode moved projected tempo events into sources.
+		// Rebuild from exactly the same track and clip order used for export.
+		if (!arrangement.patterns.empty())
+			rebuild_tempo_events();
+		else
+			sort_tempo_events();
 		std::sort(base_notes().begin(), base_notes().end());
 		notes_order_dirty = true; // recompute scan bounds for the new file
 		rebuild_base_note_index();
@@ -1591,7 +1673,10 @@ public:
 		while (header != single_midi_processor_2::MTrk_header && (cur < end))
 			header = (header << 8) | (*(cur++));
 
-		if (cur >= end)
+		// Keep accepting trailing padding after the last complete track.
+		if (header != single_midi_processor_2::MTrk_header)
+			return track_index != 0;
+		if (end - cur < 4)
 			return false;
 
 		// Read track size
@@ -1599,6 +1684,8 @@ public:
 		for (int i = 0; i < 4; i++)
 			track_size = (track_size << 8) | (*(cur++));
 
+		if (track_size > std::size_t(end - cur))
+			return false;
 		const auto track_end = cur + track_size;
 
 		while (cur < track_end)
@@ -1611,10 +1698,14 @@ public:
 			do
 			{
 				byte = *(cur++);
+				if (delta > (UINT64_MAX >> 7))
+					return false;
 				delta = (delta << 7) | (byte & 0x7F);
 			}
 			while (byte & 0x80 && cur < track_end);
 
+			if (cur == track_end || delta > UINT64_MAX - current_tick)
+				return false;
 			current_tick += delta;
 
 			// Read event
@@ -1632,6 +1723,8 @@ public:
 				if (command < 0xF0)
 					rsb = command;
 
+				if ((command < 0xF0 || command == 0xFF) && cur == track_end)
+					return false;
 				if (command < 0xF0 || command == 0xFF)
 					data1 = *(cur++);
 				else
@@ -1640,6 +1733,8 @@ public:
 
 			if (command < 0x80)
 				break;
+			if (cur == track_end && (command & 0xE0) != 0xC0)
+				return false;
 
 			switch (command >> 4)
 			{
@@ -1718,11 +1813,14 @@ public:
 					do
 					{
 						byte = *(cur++);
+						if (length > (0x0FFFFFFFu >> 7))
+							return false;
 						length = (length << 7) | (byte & 0x7F);
 					}
 					while (byte & 0x80 && cur < track_end);
 
-					if (cur + length <= track_end)
+					if ((byte & 0x80) || length > std::size_t(track_end - cur))
+						return false;
 					{
 						// Tempo map for time computations
 						if (command == 0xFF && data1 == 0x51 && length == 3 && (cur[0] || cur[1] || cur[2]))
@@ -1760,6 +1858,7 @@ public:
 			}
 		}
 
+		loaded_end_tick = std::max(loaded_end_tick, current_tick);
 		auto& info = tracks[track_index];
 		info.name = std::move(track_name);
 		info.channel = primary_channel;
@@ -3099,19 +3198,16 @@ private:
 	void rebuild_tempo_events()
 	{
 		tempo_events.clear();
-		for (const auto& [_, events] : raw_track_events)
+		for_each_song_event([&](tick_type tick, const std::vector<base_type>& bytes)
 		{
-			for (const auto& event : events)
+			if (bytes.size() == 6 && bytes[0] == 0xFF && bytes[1] == 0x51 && bytes[2] == 3)
 			{
-				if (is_tempo_event(event))
-				{
-					const auto us = (std::uint32_t(event.bytes[3]) << 16) |
-						(std::uint32_t(event.bytes[4]) << 8) | event.bytes[5];
-					if (us)
-						tempo_events.push_back({event.tick, us});
-				}
+				const auto us = (std::uint32_t(bytes[3]) << 16) |
+					(std::uint32_t(bytes[4]) << 8) | bytes[5];
+				if (us)
+					tempo_events.push_back({tick, us});
 			}
-		}
+		});
 
 		sort_tempo_events();
 	}
@@ -3400,11 +3496,12 @@ public:
 	// Active Track
 	// ========================================================================
 
-	void set_active_track(std::uint16_t track)
+	void set_active_track(std::uint16_t track, bool keep_selection = false)
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		active_track = track;
-		selected_notes.clear(); // selection gestures are per-track
+		if (!keep_selection)
+			selected_notes.clear();
 	}
 
 	std::uint16_t get_active_track() const
@@ -3782,14 +3879,15 @@ public:
 
 	/**
 	 * Write the current in-memory state to a file without treating it as a save
-	 * (dirty flag untouched). Used for playback of unsaved edits.
+	 * (dirty flag untouched). Flat exports omit pattern records. A smaller
+	 * chunk cap lets tests exercise the same path as multi-gigabyte tracks.
 	 */
-	bool export_current(const std::wstring& filepath)
+	bool export_current(const std::wstring& filepath, bool tagged = true, std::uint32_t byte_limit = UINT32_MAX)
 	{
 		std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 		if (!is_loaded)
 			return false;
-		return write_midi_from_notes(filepath);
+		return write_midi_from_notes(filepath, tagged, byte_limit);
 	}
 
 private:
@@ -3805,124 +3903,68 @@ private:
 		out.write(bytes, 4);
 	}
 
-	static void finish_and_write_track(std::ostream& out, std::vector<base_type>& track_data)
-	{
-		// End of track meta event
-		single_midi_processor_2::push_vlv(0, track_data);
-		track_data.push_back(0xFF);
-		track_data.push_back(0x2F);
-		track_data.push_back(0x00);
+#include "midi_patterns.inl"
+#include "midi_pattern_events.inl"
+#include "midi_pattern_comparison.inl"
 
-		out.write("MTrk", 4);
-		write_be32(out, std::uint32_t(track_data.size()));
-		out.write(reinterpret_cast<const char*>(track_data.data()), track_data.size());
-	}
+private:
+#include "midi_track_writer.inl"
+#include "midi_pattern_codec.inl"
 
-	bool write_midi_from_notes(const std::wstring& filepath)
+	bool write_midi_from_notes(const std::wstring& filepath, bool tagged = true,
+		std::uint32_t byte_limit = UINT32_MAX, tick_type end_tick = 0) const
 	{
-		std::ofstream out(filepath, std::ios::binary);
-		if (!out)
+		if (tagged && !playlist_conflict().empty())
 			return false;
 
-		// Group notes by track
 		std::map<std::uint16_t, std::vector<piano_note>> notes_by_track;
-		for_each_logical_note([&](const piano_note& note)
+		for_each_arranged_note([&](const piano_note& note)
 		{
 			notes_by_track[note.track_index].push_back(note);
 		});
-
-		// Keep empty tracks too so that deleting the last meta event on one
-		// track cannot renumber all subsequent tracks on reload.
-		std::vector<std::uint16_t> track_ids;
-
-		for (const auto& [id, _] : tracks)
-			track_ids.push_back(id);
-
-		for (const auto& [id, _] : notes_by_track)
-			if (!tracks.count(id))
-				track_ids.push_back(id);
-
-		for (const auto& [id, _] : raw_track_events)
+		auto raw = raw_track_events;
+		if (!tagged)
 		{
-			if (!tracks.count(id) && !notes_by_track.count(id))
-				track_ids.push_back(id);
+			for (auto& [id, events] : raw)
+				std::erase_if(events, [](const auto& ev) { return is_pattern_tag(ev); });
+			for_each_pattern_event([&](const pattern_clip&, std::size_t, std::uint16_t track,
+				tick_type tick, const auto& bytes) { raw[track].push_back({tick, bytes}); });
 		}
+		if (tagged && !arrangement.patterns.empty())
+			append_pattern_tags(raw);
 
-		std::sort(track_ids.begin(), track_ids.end());
+		// Keep empty tracks and holes so that routing survives a round trip.
+		std::uint32_t count = 1;
+		for (const auto& [id, _] : tracks)
+			count = std::max(count, 1u + id);
+		for (const auto& [id, _] : notes_by_track)
+			count = std::max(count, 1u + id);
+		for (const auto& [id, _] : raw)
+			count = std::max(count, 1u + id);
+		if (count > all_tracks)
+			return false;
 
+		std::ofstream out(filepath, std::ios::binary);
+		if (!out)
+			return false;
 		out.write("MThd", 4);
 		write_be32(out, 6);
-		write_be16(out, 1); // format 1
-		write_be16(out, std::uint16_t(std::max<size_t>(track_ids.size(), 1)));
+		write_be16(out, 1);
+		write_be16(out, 0); // Physical count includes any split tracks.
 		write_be16(out, ppqn);
-
-		if (track_ids.empty())
+		std::uint32_t physical_count = 0;
+		for (std::uint16_t id = 0; id < count; ++id)
 		{
-			// Keep the file valid: one empty track
-			std::vector<base_type> track_data;
-			finish_and_write_track(out, track_data);
-			return out.good();
+			if (!write_midi_track(out, notes_by_track[id], raw[id], physical_count, id,
+				byte_limit, id == 0 ? end_tick : 0))
+				return false;
+			notes_by_track.erase(id);
+			raw.erase(id);
 		}
-
-		static const std::vector<piano_note> no_notes;
-		static const std::vector<raw_event> no_raw;
-		for (auto id : track_ids)
-		{
-			auto notes_it = notes_by_track.find(id);
-			auto raw_it = raw_track_events.find(id);
-			write_midi_track(out,
-				notes_it != notes_by_track.end() ? notes_it->second : no_notes,
-				raw_it != raw_track_events.end() ? raw_it->second : no_raw);
-		}
-
+		out.seekp(10);
+		write_be16(out, std::uint16_t(physical_count));
+		out.close();
 		return out.good();
-	}
-
-	void write_midi_track(std::ostream& out,
-		const std::vector<piano_note>& track_notes,
-		const std::vector<raw_event>& raw_events)
-	{
-		// Merged output event: notes are reconstructed, everything else verbatim.
-		// Order at equal ticks: note-offs, then raw events, then note-ons.
-		struct out_event
-		{
-			tick_type tick;
-			std::uint8_t order;
-			std::vector<base_type> bytes;
-		};
-
-		std::vector<out_event> events;
-		events.reserve(track_notes.size() * 2 + raw_events.size());
-
-		for (const auto& note : track_notes)
-		{
-			// Velocity 0 on a note-on would read as a note-off, clamp to 1
-			events.push_back({note.start_tick, 2,
-				{ base_type(0x90 | note.channel), note.key, std::max<base_type>(note.velocity, 1) }});
-			events.push_back({note.end_tick, 0,
-				{ base_type(0x80 | note.channel), note.key, 0x40 }});
-		}
-		for (const auto& raw : raw_events)
-			events.push_back({raw.tick, 1, raw.bytes});
-
-		std::stable_sort(events.begin(), events.end(),
-			[](const out_event& a, const out_event& b)
-		{
-			if (a.tick != b.tick) return a.tick < b.tick;
-			return a.order < b.order;
-		});
-
-		std::vector<base_type> track_data;
-		tick_type current_tick = 0;
-
-		for (const auto& event : events)
-		{
-			single_midi_processor_2::push_vlv_s(event.tick - current_tick, track_data);
-			track_data.insert(track_data.end(), event.bytes.begin(), event.bytes.end());
-			current_tick = event.tick;
-		}
-
-		finish_and_write_track(out, track_data);
 	}
 
 public:
@@ -3932,6 +3974,7 @@ public:
 	// ========================================================================
 
 	bool is_file_loaded() const { return is_loaded; }
+	bool is_pattern_draft() const { return pattern_draft; }
 	bool is_modified() const { return is_dirty; }
 
 	// An owner that writes to a temporary file may clear the dirty flag only
@@ -4585,45 +4628,34 @@ public:
 		ensure_note_order();
 		std::vector<piano_note> notes_copy;
 		notes_copy.reserve(edited_notes.size());
-		for (const auto& [id, note] : edited_notes) notes_copy.push_back(note);
+		// An untouched Backbone can keep sharing the large immutable base.
+		// Use the same clipping and routing for playback, video and disk.
+		const bool share_base = !backbone_changed();
+		if (share_base)
+			for (const auto& [id, note] : edited_notes) notes_copy.push_back(note);
+		for_each_arranged_note([&](const auto& note) { notes_copy.push_back(note); }, !share_base);
 
 		std::vector<editor_event_source::control_ev> controls;
-		for (const auto& [track, events] : raw_track_events)
+		for_each_song_event([&](tick_type tick, const std::vector<base_type>& bytes)
 		{
-			for (const auto& ev : events)
+			if (bytes.size() < 2 || bytes[0] >= 0xF0)
+				return; // Metadata and SysEx are not short channel messages.
+			std::uint32_t msg = bytes[0] | (std::uint32_t(bytes[1]) << 8);
+			if ((bytes[0] & 0xE0) != 0xC0)
 			{
-				if (ev.bytes.empty())
-					continue;
-
-				const std::uint8_t status = ev.bytes[0];
-				if (status >= 0xF0) // meta/sysex: not a sendable short message
-					continue;
-
-				const std::uint8_t hi = status & 0xF0;
-				std::uint32_t msg = status;
-				if (hi == 0xC0 || hi == 0xD0) // program change / channel pressure: 2 bytes
-				{
-					if (ev.bytes.size() >= 2)
-						msg |= std::uint32_t(ev.bytes[1]) << 8;
-					else
-						continue;
-				}
-				else // CC / pitch bend / aftertouch: 3 bytes
-				{
-					if (ev.bytes.size() >= 3)
-						msg |= (std::uint32_t(ev.bytes[1]) << 8) | (std::uint32_t(ev.bytes[2]) << 16);
-					else
-						continue;
-				}
-				controls.push_back({ev.tick, msg});
+				if (bytes.size() < 3)
+					return;
+				msg |= std::uint32_t(bytes[2]) << 16;
 			}
-		}
+			controls.push_back({tick, msg});
+		});
 
 		auto tempo_copy = tempo_events;
 
 		return std::make_unique<editor_event_source>(
 			std::move(notes_copy), std::move(controls), std::move(tempo_copy), ppqn,
-			notes_storage, suppressed_base_note_ids);
+			share_base ? notes_storage : nullptr,
+			share_base ? suppressed_base_note_ids : std::unordered_set<note_id_type>{});
 	}
 };
 
