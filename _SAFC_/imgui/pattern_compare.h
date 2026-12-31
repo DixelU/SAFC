@@ -1,5 +1,6 @@
 #pragma once
 
+#include "editor_navigation.h"
 #include "folded_theme.h"
 #include "widgets.h"
 #include "../SAFC_InnerModules/midi_editor.h"
@@ -88,6 +89,10 @@ private:
 	std::uint16_t track = midi_editor::all_tracks;
 	bool ready = false, preview = false, differences_only = false, relink = false, dragging = false;
 	ImVec2 anchor;
+	ImGuiMouseButton pan_button = -1;
+	tick pan_first = 0;
+	int pan_low = 0, pan_high = 0;
+	double pitch_remainder = 0, time_remainder = 0;
 	std::string error;
 
 	void close()
@@ -103,6 +108,7 @@ private:
 
 	void fit()
 	{
+		pitch_remainder = time_remainder = 0;
 		first = comparison.offset;
 		last = first + std::max<tick>(1, comparison.length);
 		low = 127;
@@ -321,6 +327,10 @@ private:
 		ImGui::Text("%zu of %zu changes selected across all tracks", picked, changes);
 		ImGui::TextDisabled("%s", preview ? "Merged preview. Clear Preview result to change the selection." :
 			"Click to toggle. Drag to take variant changes. Alt-drag to keep originals. Grey notes are shared.");
+		ImGui::SameLine();
+		ImGui::TextDisabled("(?)");
+		ImGui::SetItemTooltip("Wheel scrolls pitch. Shift+wheel scrolls time. Ctrl+wheel zooms time over notes "
+			"or pitch over keys. Middle-drag pans both axes. Right-drag the keyboard to scroll pitch.");
 	}
 
 	static std::string describe(const difference& row)
@@ -367,6 +377,110 @@ private:
 		ImGui::EndPopup();
 	}
 
+	// Apply a relative displacement before adding the source offset. A single
+	// tick should still be addressable at the end of a very long score.
+	void set_time(tick start, tick duration, double displacement)
+	{
+		const auto earliest = comparison.offset;
+		const auto latest = earliest + std::max<tick>(1, comparison.length) - duration;
+		const auto distance = tick(std::round(std::min(std::abs(displacement), double(comparison.length))));
+		first = displacement < 0 ? start - std::min(distance, start - earliest) :
+			start + std::min(distance, latest - earliest);
+		first = std::clamp(first, earliest, latest);
+		last = first + duration;
+	}
+
+	bool navigate(const ImVec2& left, const ImVec2& right)
+	{
+		const bool hovered = ImGui::IsItemHovered();
+		if (hovered || ImGui::IsItemActive())
+			editor_navigation::claim_wheel();
+		if (dragging || (pan_button < 0 && ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+			return false;
+
+		const auto mouse = ImGui::GetIO().MousePos;
+		const bool keys = mouse.x < left.x && mouse.y >= left.y;
+		const float width = right.x - left.x;
+		const float key_height = (right.y - left.y) / (high - low + 1);
+		if (hovered && pan_button < 0)
+		{
+			if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle))
+				pan_button = ImGuiMouseButton_Middle;
+			else if (keys && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+				pan_button = ImGuiMouseButton_Right;
+			if (pan_button >= 0)
+			{
+				anchor = mouse;
+				pan_first = first;
+				pan_low = low;
+				pan_high = high;
+				pitch_remainder = time_remainder = 0;
+			}
+		}
+		if (pan_button >= 0)
+		{
+			const bool released = ImGui::IsMouseReleased(pan_button);
+			if (ImGui::IsKeyPressed(ImGuiKey_Escape) || (!released && !ImGui::IsItemActive()) ||
+				!ImGui::IsMousePosValid())
+			{
+				set_time(pan_first, last - first, 0.);
+				low = pan_low;
+				high = pan_high;
+				pan_button = -1;
+				return true;
+			}
+			const bool both = pan_button == ImGuiMouseButton_Middle;
+			ImGui::SetMouseCursor(both ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_ResizeNS);
+			if (both)
+				set_time(pan_first, last - first, (anchor.x - mouse.x) / width * double(last - first));
+			low = pan_low;
+			high = pan_high;
+			editor_navigation::pan_keys(low, high, int(std::lround((mouse.y - anchor.y) / key_height)));
+			if (released)
+				pan_button = -1;
+			return true;
+		}
+		if (!hovered)
+			return false;
+
+		auto input = editor_navigation::wheel();
+		if (keys && input.zoom)
+		{
+			const int cursor = std::clamp(high - int((mouse.y - left.y) / key_height), low, high);
+			editor_navigation::zoom_keys(low, high, cursor, input.zoom);
+			input.zoom = 0;
+			pitch_remainder = 0;
+		}
+		if (input.vertical)
+		{
+			pitch_remainder += input.vertical;
+			const int shift = int(std::trunc(pitch_remainder));
+			pitch_remainder -= shift;
+			editor_navigation::pan_keys(low, high, shift);
+			if ((low == 0 && pitch_remainder < 0) || (high == 127 && pitch_remainder > 0))
+				pitch_remainder = 0;
+		}
+		if (input.zoom || input.scroll)
+		{
+			const auto length = std::max<tick>(1, comparison.length);
+			const double fraction = std::clamp(double(mouse.x - left.x) / width, 0., 1.);
+			double span = double(last - first);
+			double delta = 0;
+			editor_navigation::navigate_time(delta, span, fraction, input, 1., double(length));
+			// Round toward the zoom direction so a two-tick view can still
+			// reach one tick. Compensate for rounding at the cursor.
+			const auto duration = input.zoom ? std::clamp(tick(input.zoom > 0 ? std::floor(span) : std::ceil(span)),
+				tick(1), length) : last - first;
+			delta += input.zoom ? fraction * (span - double(duration)) : time_remainder;
+			set_time(first, duration, delta);
+			time_remainder = input.zoom ? 0. : delta - std::round(delta);
+			if ((first == comparison.offset && time_remainder < 0) ||
+				(last == comparison.offset + length && time_remainder > 0))
+				time_remainder = 0;
+		}
+		return false;
+	}
+
 	void roll(std::uint16_t ppqn)
 	{
 		const float footer = 2 * ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() *
@@ -376,16 +490,18 @@ private:
 		const auto origin = ImGui::GetCursorScreenPos();
 		const ImVec2 left(origin.x + scaled(50.f), origin.y + ImGui::GetTextLineHeightWithSpacing());
 		const ImVec2 right(origin.x + size.x, origin.y + size.y);
+		ImGui::InvisibleButton("##Difference roll", size, ImGuiButtonFlags_MouseButtonLeft |
+			ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
+		const bool panning = navigate(left, right);
 		const float width = right.x - left.x;
 		const float row_h = (right.y - left.y) / float(high - low + 1);
 		const auto x_at = [&](tick t)
 		{
 			return left.x + width * float(double(std::clamp(t, first, last) - first) / double(last - first));
 		};
-		ImGui::InvisibleButton("##Difference roll", size);
 		const auto& io = ImGui::GetIO();
 		const auto mouse = io.MousePos;
-		const bool hover = ImGui::IsItemHovered() && mouse.x >= left.x && mouse.y >= left.y;
+		const bool hover = !panning && ImGui::IsItemHovered() && mouse.x >= left.x && mouse.y >= left.y;
 		if (hover && !preview && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 		{
 			anchor = mouse;

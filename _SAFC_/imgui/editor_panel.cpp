@@ -717,7 +717,11 @@ struct editor_panel::impl
 			if (show_playlist && !song)
 			{
 				auto result = playlist_view::action::none;
-				if (ImGui::BeginChild("Pattern playlist", {0, scaled(245.f)},
+				// Leave room for the roll below while showing multiple source rows
+				// even when the clip controls wrap onto a second line.
+				const auto height = std::clamp(ImGui::GetContentRegionAvail().y - scaled(300.f),
+					scaled(245.f), scaled(320.f));
+				if (ImGui::BeginChild("Pattern playlist", {0, height},
 					ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY))
 				{
 					playlist_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);

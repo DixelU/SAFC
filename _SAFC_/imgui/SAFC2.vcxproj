@@ -242,6 +242,7 @@
     <ClInclude Include="diagnostics_panel.h" />
     <ClInclude Include="cli.h" />
     <ClInclude Include="editor_panel.h" />
+    <ClInclude Include="editor_navigation.h" />
     <ClInclude Include="editor_playlist.h" />
     <ClInclude Include="pattern_compare.h" />
     <ClInclude Include="pattern_event_transfer.h" />

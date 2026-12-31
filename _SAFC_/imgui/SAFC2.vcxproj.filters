@@ -173,6 +173,9 @@
     <ClInclude Include="editor_panel.h">
       <Filter>ImGui frontend</Filter>
     </ClInclude>
+    <ClInclude Include="editor_navigation.h">
+      <Filter>ImGui frontend</Filter>
+    </ClInclude>
     <ClInclude Include="editor_playlist.h">
       <Filter>ImGui frontend</Filter>
     </ClInclude>

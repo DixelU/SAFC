@@ -1,5 +1,6 @@
 #pragma once
 
+#include "editor_navigation.h"
 #include "folded_theme.h"
 #include "widgets.h"
 #include "../SAFC_InnerModules/midi_editor.h"
@@ -77,9 +78,13 @@ private:
 	drag_kind drag = drag_kind::none;
 	float drag_x = 0;
 	double first_tick = 0, span = 0;
+	bool panning = false;
+	ImVec2 pan_anchor{};
+	double pan_start = 0;
+	float pan_scroll = 0;
 	number cursor = 0, properties_id = 0, source_length = 0;
 	std::string source_name;
-	bool reveal = false;
+	bool reveal = false, reset_scroll = true;
 
 	template<class Function>
 	static bool apply(std::string& status, Function operation)
@@ -342,6 +347,46 @@ private:
 		}
 	}
 
+	void navigate_timeline(bool hovered, bool held, float left, float width, float row_height, double end)
+	{
+		const auto mouse = ImGui::GetMousePos();
+		const bool released = ImGui::IsMouseReleased(ImGuiMouseButton_Middle);
+		if (panning && ((!held && !released) || ImGui::IsKeyPressed(ImGuiKey_Escape) || !ImGui::IsMousePosValid()))
+		{
+			first_tick = pan_start;
+			ImGui::SetScrollY(pan_scroll);
+			panning = false;
+			return;
+		}
+		if (drag != drag_kind::none || ImGui::IsMouseDown(ImGuiMouseButton_Left))
+			return;
+		if (hovered && held && ImGui::IsMouseClicked(ImGuiMouseButton_Middle))
+		{
+			panning = true;
+			pan_anchor = mouse;
+			pan_start = first_tick;
+			pan_scroll = ImGui::GetScrollY();
+		}
+		if (panning)
+		{
+			ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+			first_tick = pan_start - (mouse.x - pan_anchor.x) * span / width;
+			ImGui::SetScrollY(pan_scroll - (mouse.y - pan_anchor.y));
+			if (released)
+				panning = false;
+		}
+		else if (hovered)
+		{
+			// Limit the step to one page in short, user-resized playlists.
+			const float page = std::clamp(std::floor(ImGui::GetWindowHeight() / row_height), 1.f, 3.f);
+			const auto input = editor_navigation::wheel(page);
+			if (input.vertical)
+				ImGui::SetScrollY(ImGui::GetScrollY() - float(input.vertical) * row_height);
+			editor_navigation::navigate_time(first_tick, span, (mouse.x - left) / width, input, 1., end * 2);
+		}
+		first_tick = std::clamp(first_tick, 0., (std::max)(0., end - span * .5));
+	}
+
 	void draw_timeline(midi_editor& editor, std::string& status, number snap, action& result)
 	{
 		const auto* active = sync_selection(editor);
@@ -365,7 +410,7 @@ private:
 			span *= .5;
 		ImGui::SameLine();
 		span = std::clamp(span, 1., end * 2);
-		const double min_tick = 0, max_tick = (std::max)(end + span * .5 - span, 0.);
+		const double min_tick = 0, max_tick = (std::max)(end - span * .5, 0.);
 		if (reveal && active)
 			first_tick = double(active->start) - span * .1;
 		first_tick = std::clamp(first_tick, 0., max_tick);
@@ -374,44 +419,63 @@ private:
 		    ImGuiSliderFlags_AlwaysClamp);
 		ImGui::SameLine();
 		ImGui::TextDisabled("Drag or trim | Alt skips snap");
+		ImGui::SetItemTooltip("Wheel scrolls rows. Ctrl+wheel zooms at the pointer. Shift+wheel scrolls time. "
+		    "Middle-drag pans both axes.");
 
 		const float label = (std::min)(scaled(155.f), ImGui::GetContentRegionAvail().x * .32f);
 		const float width = (std::max)(1.f, ImGui::GetContentRegionAvail().x - label - ImGui::GetStyle().ScrollbarSize);
 		const float height = ImGui::GetTextLineHeight() + scaled(13.f);
 		const auto origin = ImGui::GetCursorScreenPos();
 		const float left = origin.x + label;
-		auto x_at = [&](double t)
-		{
-			return left + float((t - first_tick) / span) * width;
-		};
-		double step = beat;
-		while (step / span * width < scaled(44.f))
-			step *= 2;
-		const auto grid_start = std::ceil(first_tick / step);
-		const int columns = int(span / step) + 1;
 		auto* ruler = ImGui::GetWindowDrawList();
-		ruler->AddText(origin, ImGui::GetColorU32(ImGuiCol_TextDisabled), "SOURCE / USES");
-		for (int i = 0; i < columns; ++i)
-		{
-			const auto t = (grid_start + i) * step;
-			const auto text = "Q" + std::to_string(snapped_tick(t / beat + 1, 1));
-			if (x_at(t) + ImGui::CalcTextSize(text.c_str()).x < left + width)
-				ruler->AddText({x_at(t), origin.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), text.c_str());
-		}
-		ImGui::Dummy({width, ImGui::GetTextLineHeight()});
-		ImGui::SetItemTooltip("Q counts quarter notes from the beginning of the song.");
+		ImGui::InvisibleButton("##Ruler", {label + width, ImGui::GetTextLineHeight()}, ImGuiButtonFlags_MouseButtonMiddle);
+		editor_navigation::claim_wheel();
+		const bool over_ruler = ImGui::IsItemHovered();
+		const bool ruler_held = ImGui::IsItemActive();
+		ImGui::SetItemTooltip("Q counts quarter notes. Ctrl+wheel zooms time. Shift+wheel scrolls time. Middle-drag pans.");
 
+		// A new document reuses this ImGui child ID. Start at its first lane.
+		if (reset_scroll)
+		{
+			ImGui::SetNextWindowScroll({-1.f, 0.f});
+			reset_scroll = false;
+		}
 		if (ImGui::BeginChild("Lanes", {0, (std::max)(height, ImGui::GetContentRegionAvail().y)}, ImGuiChildFlags_None,
-		        ImGuiWindowFlags_AlwaysVerticalScrollbar))
+		        ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 		{
 			const auto top = ImGui::GetCursorScreenPos();
 			const float bottom = top.y + height * float(list.patterns.size() + 1);
-			ImGui::InvisibleButton("##Grid", {width + label, bottom - top.y});
+			// Keep navigation active in the space below the last source, too.
+			const float grid_height = (std::max)(bottom - top.y, ImGui::GetWindowHeight());
+			ImGui::InvisibleButton("##Grid", {width + label, grid_height},
+			    ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+			editor_navigation::claim_wheel();
 			const auto& io = ImGui::GetIO();
 			const auto mouse = io.MousePos;
-			const bool hovered = ImGui::IsItemHovered();
-			const bool clicked = hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 			const bool held = ImGui::IsItemActive();
+			navigate_timeline(over_ruler || ImGui::IsItemHovered(), ruler_held || held, left, width, height, end);
+			const bool hovered = ImGui::IsItemHovered() && !panning;
+			const bool clicked = hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+
+			// The ruler, clip hit tests and drag previews all use the updated time range.
+			auto x_at = [&](double t)
+			{
+				return left + float((t - first_tick) / span) * width;
+			};
+			double step = beat;
+			while (step / span * width < scaled(44.f))
+				step *= 2;
+			const auto grid_start = std::ceil(first_tick / step);
+			const int columns = int(span / step) + 1;
+			ruler->AddText(origin, ImGui::GetColorU32(ImGuiCol_TextDisabled), "SOURCE / USES");
+			for (int i = 0; i < columns; ++i)
+			{
+				const auto t = (grid_start + i) * step;
+				const auto text = "Q" + std::to_string(snapped_tick(t / beat + 1, 1));
+				if (x_at(t) + ImGui::CalcTextSize(text.c_str()).x < left + width)
+					ruler->AddText({x_at(t), origin.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), text.c_str());
+			}
+
 			if (drag != drag_kind::none &&
 			    (!active || ImGui::IsKeyPressed(ImGuiKey_Escape) ||
 			        (!held && !ImGui::IsMouseReleased(ImGuiMouseButton_Left))))

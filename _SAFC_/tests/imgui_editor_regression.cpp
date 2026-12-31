@@ -692,6 +692,46 @@ int main()
         const auto& trimmed = saved->playlist().clips.back();
         require(trimmed.offset > 0 && trimmed.start == moved_start + trimmed.offset &&
             saved->playlist().patterns.size() == 1, "Left trim lost its source offset or broke the link.");
+
+        auto wheel = [&](ImVec2 at, float delta, ImGuiKey modifier = ImGuiKey_None, float horizontal = 0.f)
+        {
+            io.AddMousePosEvent(at.x, at.y);
+            if (modifier != ImGuiKey_None) io.AddKeyEvent(modifier, true);
+            frame(); // Hover the canvas before dispatching the wheel.
+            io.AddMouseWheelEvent(horizontal, delta); frame();
+            if (modifier != ImGuiKey_None) io.AddKeyEvent(modifier, false);
+            frame(); frame();
+        };
+
+        // Empty lanes give us a known 16-beat view, independent of the
+        // earlier clip lengths. Scroll a page, then pull it up one more row.
+        const auto scroll_fixture = directory / L"editor-scroll.mid";
+        saved->remove_pattern(trimmed.pattern);
+        for (int i = 1; i <= 12; ++i)
+            saved->create_pattern("Row " + std::to_string(i), 480);
+        require(saved->save_file(scroll_fixture.wstring()), "Cannot write playlist scroll fixture.");
+        saved.reset();
+        load_fixture(scroll_fixture);
+        const float lane_height = ImGui::GetTextLineHeight() + scaled(13.f);
+        const float grid_width = lanes->WorkRect.Max.x - left;
+        const ImVec2 cursor(left + .6f * grid_width, lanes->DC.CursorStartPos.y + .5f * lane_height);
+        require(lanes->Scroll.y == 0, "Opening a new playlist kept the previous vertical scroll.");
+        const int page = std::clamp(int(lanes->Size.y / lane_height), 1, 3);
+        wheel(cursor, -1.f);
+        require(std::abs(lanes->Scroll.y - page * lane_height) < 1.5f, "Playlist wheel scrolled the wrong number of rows.");
+        wheel(cursor, 1.f, ImGuiMod_Ctrl);
+        wheel(cursor, -1.f, ImGuiMod_Shift);
+        drag_button(cursor, {cursor.x - grid_width / 8, cursor.y - lane_height}, ImGuiMouseButton_Middle);
+        require(!editor.has_unsaved_changes(), "Playlist navigation edited a clip.");
+        drag(cursor, cursor);
+        activate(playlist_id("Place"));
+        saved = save();
+        // Zoom keeps tick 4608 under the mouse. Shift and drag add 10% and
+        // 12.5% of the new 6144-tick span. Tick 5990 snaps to 6000.
+        const auto& placed = saved->playlist().clips.back();
+        require(saved->playlist().patterns.at(placed.pattern).name == "Row " + std::to_string(page + 1) &&
+            placed.start == 6000,
+            "Playlist scrolling, pointer zoom or middle-drag placed a clip on the wrong row or tick.");
         saved.reset();
 
         // Two independent sources with one velocity change in view and one
@@ -735,13 +775,45 @@ int main()
         require(compare && compare->WasActive, "Pattern comparison did not open.");
         for (const char* label : {"Take visible", "Keep visible", "Reset choices", "Preview result"})
             probe(compare->GetID(label), label);
+        auto filter_value = [&](const char* label)
+        {
+            const auto id = compare->GetID(label);
+            activate(id);
+            auto* state = ImGui::GetInputTextState(id);
+            require(state && *state->GetText(), "Cannot read the comparison roll filter.");
+            const int value = std::stoi(state->GetText());
+            key(ImGuiKey_Enter, false);
+            return value;
+        };
+        const float keyboard = scaled(50.f);
+        const float roll_left = compare->WorkRect.Min.x + keyboard;
+        const float roll_width = compare->WorkRect.Max.x - roll_left;
+        const float roll_y = compare->Pos.y + compare->Size.y * .55f;
+        wheel({roll_left - keyboard * .5f, roll_y}, 3.f, ImGuiMod_Ctrl);
+        const int zoom_low = filter_value("##Low");
+        require(filter_value("##High") - zoom_low + 1 == 11, "Ctrl+wheel over keys did not zoom pitch.");
+        activate(compare->GetID("Fit"));
         activate(compare->GetID("##High"));
         key(ImGuiKey_A, true);
-        io.AddInputCharactersUTF8("65");
+        io.AddInputCharactersUTF8("78");
         frame(); frame();
         key(ImGuiKey_Enter, false);
+        // Zoom around tick 1440 at 75% width, pan earlier by a tenth of
+        // the zoomed span and drag right by another quarter. Allow for
+        // pixel rounding. A plain wheel step then hides key 76 but keeps 60.
+        const ImVec2 pivot(roll_left + roll_width * .75f, roll_y);
+        wheel(pivot, 2.f, ImGuiMod_Ctrl);
+        wheel(pivot, 1.f, ImGuiMod_Shift);
+        drag_button({pivot.x - roll_width * .25f, roll_y}, pivot, ImGuiMouseButton_Middle);
+        wheel(pivot, -1.f);
+        require(std::abs(filter_value("##First") - 89) <= 5 && std::abs(filter_value("##Last") - 1317) <= 5 &&
+            filter_value("##High") == 75, "Comparison roll navigation did not update the visible time and key ranges.");
         activate(compare->GetID("Take visible"));
         activate(compare->GetID("Preview result"));
+        const int before_scroll = filter_value("##First");
+        wheel(pivot, 0.f, ImGuiKey_None, -1.f);
+        require(filter_value("##First") == before_scroll + 123 && filter_value("##High") == 75 &&
+            !editor.has_unsaved_changes(), "Horizontal wheel in preview changed pitch, edited notes or failed to scroll.");
         activate(compare->GetID("Merge selected"));
         require(!compare->Active && editor.has_unsaved_changes(), "Selective pattern merge did not commit.");
         saved = save();

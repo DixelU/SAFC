@@ -148,6 +148,19 @@ Open a MIDI and enable **Playlist**. The **Backbone** roll holds notes outside
 patterns. Each pattern can contain notes and other events across multiple MIDI
 tracks. Each clip plays a slice of that source in the song.
 
+The playlist and **Compare patterns** roll share these controls.
+
+| Gesture | Action |
+| --- | --- |
+| Wheel | Scroll through pattern rows or pitches |
+| Ctrl+wheel | Zoom time around the pointer, or zoom pitch over the comparison keyboard |
+| Shift+wheel or horizontal wheel | Scroll along the timeline |
+| Middle-drag | Pan both axes |
+| Right-drag on the comparison keyboard | Scroll pitches |
+
+**Fit** restores the time range and, in the comparison roll, fits the visible
+track's pitches. Navigation also works while previewing a merge.
+
 1. Enable **Select across tracks**, box-select notes in the roll and click
    **Extract pattern**. The first clip keeps their original timing. Alternatively,
    **New pattern** creates an empty source. **Import MIDI** scales notes to the
