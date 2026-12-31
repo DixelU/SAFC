@@ -260,6 +260,24 @@ void partial_clips(const fs::path& dir)
         recovery.get_track_count() > 3 && recovery.get_note_count() == rendered.size(),
         "Partial shard recovery merged unrelated physical tracks.");
 
+    // Retain the recovered physical tracks, but never write stale split
+    // headers in front of a newly authored catalog or into a flat export.
+    const auto fresh = recovery.create_pattern("After recovery", 48);
+    auto draft = recovery.edit_pattern(fresh);
+    draft->insert_note(0, 24, 81, 92);
+    recovery.apply_pattern(fresh, *draft);
+    recovery.place_pattern(fresh, 240);
+    for (bool tagged_output : {true, false})
+    {
+        const auto output = dir / (tagged_output ? "recovered.mid" : "recovered-flat.mid");
+        midi_editor rebuilt;
+        check(recovery.export_current(output.wstring(), tagged_output) && rebuilt.load_file(output.wstring()) &&
+            rebuilt.playlist_warning().empty() && rebuilt.get_track_count() == recovery.get_track_count() &&
+            playback(rebuilt) == playback(recovery), "Old split headers invalidated the recovered MIDI.");
+        check(tagged_output ? rebuilt.playlist().patterns.contains(fresh) && rebuilt.playlist().clips.size() == 2 :
+            rebuilt.playlist().patterns.empty(), "Recovery did not honor the requested export format.");
+    }
+
     editor.update_clip(second, 59, 24, 0);
     check(!editor.playlist_conflict().empty() && !editor.export_current((dir / "blocked.mid").wstring()),
         "A one-tick overlap on shared tracks allowed an ambiguous tagged save.");
@@ -275,6 +293,180 @@ void partial_clips(const fs::path& dir)
         routed.get_track_count() > 3 && routed.playlist().clips.size() == 3 &&
         routed.playlist_conflict().empty() && same_notes(*routed.playlist().patterns.at(pattern).notes, source),
         "Resolved placements lost their routes or changed the shared source.");
+}
+
+void zero_tick_boundary(const fs::path& dir)
+{
+    // Two instantaneous Backbone pairs at a clip start. One shares even
+    // its pitch and channel with the following positive-duration attack.
+    midi_editor editor;
+    check(editor.load_file((dir / "input.mid").wstring()), "Missing fixture.");
+    const auto id = extract(editor);
+    editor.insert_note(12,12,45,91,1,1);
+    editor.insert_note(12,12,60,88,1,1);
+    editor.insert_note(84,84,60,89,1,1);
+    editor.place_pattern(id, 84);
+    const auto file = dir / "zero-boundary.mid";
+    midi_editor reopened;
+    check(editor.playlist_conflict().empty() && editor.save_file(file.wstring()) &&
+        reopened.load_file(file.wstring()) && reopened.playlist_warning().empty() &&
+        reopened.playlist().patterns.size() == 1 && reopened.playlist().clips.size() == 3 &&
+        same_notes(reopened.get_all_notes(), editor.get_all_notes()) &&
+        same_notes(*reopened.playlist().patterns.at(id).notes, *editor.playlist().patterns.at(id).notes),
+        "A zero-tick Backbone pair invalidated the catalog or changed note ownership.");
+}
+
+void route_reuse(const fs::path& dir)
+{
+    midi_editor editor;
+    check(editor.load_file((dir / "input.mid").wstring()), "Missing fixture.");
+    const auto id = extract(editor);
+    // Pairs of simultaneous copies occupy two tracks each. Leave a gap
+    // and insert in reverse time order to exercise the allocation sweep.
+    for (int i = 11; i > 0; --i)
+        editor.place_pattern(id, 12 + 72 * i);
+    for (int i = 11; i >= 0; --i)
+        if (i != 3) editor.place_pattern(id, 12 + 72 * i);
+    editor.resolve_playlist_conflicts();
+    check(editor.get_track_count() == 5 && editor.playlist_conflict().empty(),
+        "Disjoint collisions consumed a fresh track per clip.");
+    const auto routes = editor.playlist().clips.back().routes;
+    check(routes.size() == 2 && routes.at(1) != routes.at(2), "Simultaneous voices shared a destination.");
+    const auto file = dir / "reuse.mid";
+    midi_editor song;
+    check(editor.save_file(file.wstring()) && song.load_file(file.wstring()) &&
+        song.playlist_warning().empty() && playback(editor) == playback(song), "Reused routes failed to round-trip.");
+
+    song.place_pattern(id, 12 + 72 * 3);
+    song.resolve_playlist_conflicts();
+    check(song.get_track_count() == 5 && song.playlist().clips.back().routes == routes &&
+        song.playlist_conflict().empty(), "Could not reuse the gap between existing routes after reload.");
+    song.undo();
+    check(song.get_track_count() == 5 && !song.playlist_conflict().empty() &&
+        song.playlist().clips.back().routes.empty(), "A route-only edit failed to undo.");
+    song.redo();
+    check(song.playlist_conflict().empty(), "A route-only edit failed to redo.");
+    song.place_pattern(id, 12 + 72 * 3 + 1);
+    song.resolve_playlist_conflicts();
+    check(song.playlist_conflict().empty() && song.get_track_count() == 7,
+        "Overlapping clips displaced existing routed windows.");
+    song.undo();
+    check(song.get_track_count() == 5 && !song.playlist_conflict().empty(), "New tracks survived routing undo.");
+}
+
+void repeated_mismatches(const fs::path& dir)
+{
+    midi_editor editor;
+    check(editor.load_file((dir / "input.mid").wstring()), "Missing fixture.");
+    const auto id = extract(editor);
+    for (unsigned i = 1; i < 12; ++i) editor.place_pattern(id, 12 + 72 * i);
+    // Route only track 1 of the last placement. Track 2 then appears
+    // before the routed track in file order, unlike the other repetitions.
+    editor.insert_note(805,810,45,87,1,1);
+    editor.resolve_playlist_conflicts();
+    const auto route = editor.playlist().clips.back().routes;
+    check(route.size() == 1 && route.at(1) == 3, "Expected one rerouted track.");
+    const auto file = dir / "repeats.mid";
+    check(editor.save_file(file.wstring()), "Cannot save repeated phrase.");
+    auto data = read_file(file);
+    const bytes attack{0x91,62,92};
+    auto first = std::search(data.begin(), data.end(), attack.begin(), attack.end());
+    auto last = std::find_end(data.begin(), data.end(), attack.begin(), attack.end());
+    check(first < last && last != data.end(), "Missing repeated attacks.");
+    first[2] = 51;
+    for (bool change_last : {false, true})
+    {
+        if (change_last) last[2] = 51;
+        const auto edited = dir / "edited-repeats.mid";
+        write_file(edited, data);
+        midi_editor loaded;
+        check(loaded.load_file(edited.wstring()) && loaded.playlist().patterns.size() == 2 &&
+            loaded.playlist().mismatches.size() == 1, "One changed performance should require one review.");
+        const auto& list = loaded.playlist();
+        const auto variant = list.clips[1].pattern;
+        check(variant != id && list.mismatches.at(variant).original == id &&
+            same_notes(*list.patterns.at(id).notes, *editor.playlist().patterns.at(id).notes) &&
+            list.clips.back().routes == route && list.clips.back().pattern == (change_last ? variant : id),
+            "The edited first copy displaced the majority or routing changed the grouping.");
+        for (std::size_t i = 2; i < 12; ++i)
+            check(list.clips[i].pattern == id, "Unchanged repeats lost their source.");
+        auto diff = loaded.compare_patterns(id, variant);
+        const auto row = std::find_if(diff.rows.begin(), diff.rows.end(), [](const auto& r) { return !r.shared; });
+        check(row != diff.rows.end() && row->variant && row->variant->velocity == 51,
+            "A grouped variant did not retain the velocity change.");
+        midi_editor reloaded;
+        const auto pending = dir / "pending-repeats.mid";
+        check(loaded.save_file(pending.wstring()) && reloaded.load_file(pending.wstring()) &&
+            reloaded.playlist().mismatches.size() == 1 && playback(loaded) == playback(reloaded),
+            "Saving a grouped review lost a pending change.");
+        loaded.merge_patterns(diff, {}, true);
+        check(loaded.playlist().patterns.size() == 1 && playback(loaded) == playback(editor),
+            "Relinking a grouped variant failed to restore all placements.");
+    }
+}
+
+void repeated_event_edits(const fs::path& dir)
+{
+    midi_editor editor;
+    check(editor.load_file((dir / "input.mid").wstring()), "Missing fixture.");
+    const auto id = editor.create_pattern("Events", 32);
+    auto draft = editor.edit_pattern(id);
+    draft->set_channel_control_point(0, 0, midi_editor::control_lane::channel_volume, 12, 101);
+    editor.apply_pattern(id, *draft);
+    for (unsigned i = 0; i < 5; ++i) editor.place_pattern(id, 32 * i);
+    // The last copy has the same audible window but a fixed length.
+    editor.update_clip(editor.playlist().clips.back().id, 128, 0, 32);
+    const auto path = dir / "event-repeats.mid";
+    check(editor.export_current(path.wstring()), "Could not save repeated automation.");
+    auto data = read_file(path);
+    const bytes cc{0xB0,7,101};
+    auto it = std::search(data.begin(), data.end(), cc.begin(), cc.end());
+    check(it != data.end(), "Missing stored automation.");
+    // Leave the E packet intact, alter four of its five R projections.
+    for (auto value : {75,101,75,76,75})
+    {
+        it = std::search(it + 3, data.end(), cc.begin(), cc.end());
+        check(it != data.end(), "Missing automation repeat.");
+        it[2] = std::uint8_t(value);
+    }
+    write_file(path, data);
+    midi_editor result;
+    check(result.load_file(path.wstring()), "Cannot reload automation.");
+    const auto& list = result.playlist();
+    check(list.clips.size() == 6 && list.mismatches.size() == 3 && list.clips[2].pattern == id &&
+        list.clips[1].pattern == list.clips[3].pattern &&
+        list.clips[1].pattern != list.clips[4].pattern && list.clips[1].pattern != list.clips[5].pattern &&
+        list.mismatches.at(list.clips[1].pattern).follows_end && !list.mismatches.at(list.clips[5].pattern).follows_end &&
+        result.pattern_events(list.clips[4].pattern).at(0).bytes.back() == 76,
+        "Grouping ignored event content or merged fixed and open-ended reviews.");
+}
+
+void cropped_blocks(const fs::path& dir)
+{
+    midi_editor editor;
+    check(editor.load_file((dir / "input.mid").wstring()), "Missing fixture.");
+    const auto id = editor.create_pattern("Long source", 4096);
+    auto draft = editor.edit_pattern(id);
+    draft->insert_note(0,4000,78,99);
+    for (unsigned i = 0; i < 3072; ++i)
+        draft->insert_note(i,i+1,60,80);
+    editor.apply_pattern(id, *draft);
+    notes expected = editor.get_all_notes();
+    std::uint64_t start = 120;
+    for (unsigned offset : {3072, 2047, 3050, 3999, 4000, 1023})
+    {
+        editor.update_clip(editor.place_pattern(id, start), start, offset, 24);
+        if (offset < 4000)
+            expected.emplace_back(start, start + std::min(24u, 4000 - offset), 78, 99);
+        for (auto i = offset; i < std::min(offset + 24, 3072u); ++i)
+            expected.emplace_back(start + i - offset, start + i - offset + 1, 60, 80);
+        start += 24;
+    }
+    const auto path = dir / "long-tail.mid";
+    midi_editor flat;
+    check(editor.export_current(path.wstring(), false) && flat.load_file(path.wstring()) &&
+        same_notes(flat.get_all_notes(), expected) && playback(editor) == playback(flat),
+        "Skipping cropped source blocks lost a sustained note or included a finished one.");
 }
 
 void selective_merge(const fs::path& dir)
@@ -641,6 +833,11 @@ int main()
         } temporary{dir};
         fixture(dir / "input.mid");
         partial_clips(dir);
+        zero_tick_boundary(dir);
+        route_reuse(dir);
+        repeated_mismatches(dir);
+        repeated_event_edits(dir);
+        cropped_blocks(dir);
         selective_merge(dir);
         merge_routed_slice(dir);
         hidden_notes(dir);

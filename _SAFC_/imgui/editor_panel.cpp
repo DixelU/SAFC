@@ -598,10 +598,30 @@ struct editor_panel::impl
 			document->mark_saved();
 	}
 
+	// Scope changes and history can restore a selection made on other tracks.
+	// Trim it at those boundaries, without walking selected notes on idle frames.
+	void keep_active_track_selection()
+	{
+		if (!across_tracks)
+			document->keep_active_track_selection();
+	}
+
+	void step_history(bool redo)
+	{
+		const auto version = document->get_selection_version();
+		if (redo)
+			document->redo();
+		else
+			document->undo();
+		if (version != document->get_selection_version())
+			keep_active_track_selection();
+	}
+
 	void switch_roll(std::shared_ptr<midi_editor> roll)
 	{
 		finish_gesture(false);
 		document = std::move(roll);
+		keep_active_track_selection();
 		pointer_tick.reset();
 		meta_editor = {};
 		draw_channel = named_track = -1;
@@ -711,9 +731,15 @@ struct editor_panel::impl
 					ImGui::TextDisabled("Backbone  |  %zu patterns", list.patterns.size());
 			}
 			ImGui::SameLine();
-			if (ImGui::Checkbox("Select across tracks", &across_tracks) && across_tracks)
-				ghosts = true;
-			ImGui::SetItemTooltip("Box select or Ctrl+A across all tracks. Switching tracks keeps the selection.");
+			if (ImGui::Checkbox("Select across tracks", &across_tracks))
+			{
+				if (across_tracks)
+					ghosts = true;
+				else
+					keep_active_track_selection();
+			}
+			ImGui::SetItemTooltip("Box select or Ctrl+A across all tracks. Switching tracks keeps the selection. "
+				"Turning this off keeps only the active track's selection.");
 			if (show_playlist && !song)
 			{
 				auto result = playlist_view::action::none;
@@ -1303,12 +1329,12 @@ struct editor_panel::impl
 		if (tool != tool_kind::none)
 			return;
 
+		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z))
+			step_history(io.KeyShift);
+		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y))
+			step_history(true);
 		if (playlist_focused)
 		{
-			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z))
-				io.KeyShift ? document->redo() : document->undo();
-			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y))
-				document->redo();
 			if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false))
 				save(false);
 			if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
@@ -1318,15 +1344,6 @@ struct editor_panel::impl
 		// Only undo/redo and moves repeat while held; the other shortcuts act once per press.
 		if (io.KeyCtrl)
 		{
-			if (ImGui::IsKeyPressed(ImGuiKey_Z))
-			{
-				if (io.KeyShift)
-					document->redo();
-				else
-					document->undo();
-			}
-			if (ImGui::IsKeyPressed(ImGuiKey_Y))
-				document->redo();
 			if (ImGui::IsKeyPressed(ImGuiKey_C, false))
 				copy_selection(false);
 			if (ImGui::IsKeyPressed(ImGuiKey_X, false))
@@ -1355,7 +1372,11 @@ struct editor_panel::impl
 		else if (io.KeyAlt)
 		{
 			if (!across_tracks && ImGui::IsKeyPressed(ImGuiKey_V, false))
+			{
 				ghosts = !ghosts;
+				if (!ghosts)
+					keep_active_track_selection();
+			}
 			if (ImGui::IsKeyPressed(ImGuiKey_C, false))
 				document->change_channel_selected(std::uint8_t(channel()));
 			if (ImGui::IsKeyPressed(ImGuiKey_U, false))
@@ -1464,7 +1485,10 @@ struct editor_panel::impl
 				ImGui::SameLine();
 			ImGui::BeginDisabled(tool != tool_kind::none || gesture != gesture_kind::none);
 			if (ImGui::Checkbox("Playlist", &show_playlist) && !show_playlist)
+			{
 				across_tracks = false;
+				keep_active_track_selection();
+			}
 			ImGui::EndDisabled();
 			ImGui::SetItemTooltip("Arrange patterns, extract selected notes across tracks and edit the Backbone.");
 			if (!show_playlist && !document->playlist_conflict().empty())
@@ -1477,13 +1501,13 @@ struct editor_panel::impl
 		ImGui::BeginDisabled(tool != tool_kind::none);
 		ImGui::BeginDisabled(!document->can_undo());
 		if (ImGui::Button("Undo"))
-			document->undo();
+			step_history(false);
 
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!document->can_redo());
 		if (ImGui::Button("Redo"))
-			document->redo();
+			step_history(true);
 
 		ImGui::EndDisabled();
 		ImGui::SameLine();
@@ -1699,7 +1723,8 @@ struct editor_panel::impl
 		}
 
 		ImGui::BeginDisabled(across_tracks);
-		ImGui::Checkbox("Ghost tracks", &ghosts);
+		if (ImGui::Checkbox("Ghost tracks", &ghosts) && !ghosts)
+			keep_active_track_selection();
 		ImGui::EndDisabled();
 		ImGui::Checkbox("Controller lane", &show_lane);
 	}
@@ -3210,7 +3235,14 @@ struct editor_panel::impl
 					draw_document();
 					if (!blocking())
 					{
-						meta_editor.draw(*document);
+						// The meta dialog also exposes the document's shared Undo/Redo.
+						if (ImGui::IsPopupOpen("Meta events"))
+						{
+							const auto version = document->get_selection_version();
+							meta_editor.draw(*document);
+							if (version != document->get_selection_version())
+								keep_active_track_selection();
+						}
 						if (!song)
 						{
 							comparison.draw(*document, status);

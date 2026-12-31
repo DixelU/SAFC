@@ -127,51 +127,138 @@ bool midi_editor::backbone_changed() const
 
 std::string midi_editor::check_collisions(pattern_playlist& list, bool resolve, std::size_t& track_count) const
 {
+	struct reroute
+	{
+		pattern_clip* clip;
+		std::uint16_t source;
+		tick_type end;
+	};
+	std::string first_conflict;
+	std::vector<reroute> conflicts;
+	std::set<std::uint16_t> routed_tracks;
 	using interval_map = std::map<tick_type, std::pair<tick_type, std::uint64_t>>;
 	std::map<std::uint16_t, interval_map> reserved;
 	std::map<std::uint64_t, std::set<std::uint16_t>> occupied;
 	const auto& main = list.clips.front();
 	const auto main_end = main.start + clip_duration(main);
-	for (auto& clip : list.clips)
+	const auto reserve_track = [&](pattern_clip& clip, std::uint16_t source, std::uint16_t dest, tick_type end)
 	{
-		if (!clip.pattern)
-			continue;
-		auto [entry, inserted] = occupied.try_emplace(clip.pattern);
-		if (inserted)
-			for (const auto& note : *list.patterns.at(clip.pattern).notes)
-				entry->second.insert(note.track_index);
-		const auto end = clip.start + clip_duration(clip);
-		for (const auto source : entry->second)
+		auto& windows = reserved[dest];
+		auto next = windows.lower_bound(clip.start);
+		if (next != windows.begin() && std::prev(next)->second.first > clip.start)
+			--next;
+		const bool overlap = next != windows.end() && next->first < end;
+		bool backbone = false;
+		if (!overlap && main.start < end && clip.start < main_end)
 		{
-			auto dest = output_track(clip, source);
-			auto& windows = reserved[dest];
-			auto next = windows.lower_bound(clip.start);
-			if (next != windows.begin() && std::prev(next)->second.first > clip.start)
-				--next;
-			const bool overlap = next != windows.end() && next->first < end;
-			bool backbone = false;
-			if (!overlap && main.start < end && clip.start < main_end)
+			const auto lo = main.offset + (std::max(clip.start, main.start) - main.start);
+			const auto hi = main.offset + (std::min(end, main_end) - main.start);
+			for_each_note_intersecting(lo, hi, [&](const piano_note&) { backbone = true; }, dest);
+		}
+		if (!backbone && !overlap)
+		{
+			windows.emplace(clip.start, std::pair{end, clip.id});
+			if (resolve && dest != source)
+				routed_tracks.insert(dest);
+			return;
+		}
+		if (first_conflict.empty())
+			first_conflict = "Track " + std::to_string(dest) + " overlaps: clip " +
+				std::to_string(clip.id) + " and " +
+				(backbone ? "Backbone" : "clip " + std::to_string(next->second.second)) +
+				" at ticks " + std::to_string(clip.start) + "-" + std::to_string(end) + ".";
+		if (resolve)
+			conflicts.push_back({&clip, source, end});
+	};
+
+	// Reserve existing routes first, then direct placements in playlist order.
+	// New routes must not displace a clip that happens to be visited later.
+	for (bool routed : {true, false})
+	{
+		for (auto& clip : list.clips)
+		{
+			if (!clip.pattern || (routed && clip.routes.empty()))
+				continue;
+			auto [entry, inserted] = occupied.try_emplace(clip.pattern);
+			if (inserted)
+				for (const auto& note : *list.patterns.at(clip.pattern).notes)
+					entry->second.insert(note.track_index);
+			const auto end = clip.start + clip_duration(clip);
+			for (const auto source : entry->second)
 			{
-				const auto lo = main.offset + (std::max(clip.start, main.start) - main.start);
-				const auto hi = main.offset + (std::min(end, main_end) - main.start);
-				for_each_note_intersecting(lo, hi, [&](const piano_note&) { backbone = true; }, dest);
+				const auto dest = output_track(clip, source);
+				if (routed != (dest != source))
+					continue;
+				reserve_track(clip, source, dest, end);
+				if (!resolve && !first_conflict.empty())
+					return first_conflict;
 			}
-			if (backbone || overlap)
-			{
-				if (!resolve)
-					return "Track " + std::to_string(dest) + " overlaps: clip " +
-						std::to_string(clip.id) + " and " +
-						(backbone ? "Backbone" : "clip " + std::to_string(next->second.second)) +
-						" at ticks " + std::to_string(clip.start) + "-" + std::to_string(end) + ".";
-				if (track_count >= all_tracks)
-					throw std::runtime_error("No free MIDI tracks remain. Move or trim the clips.");
-				dest = std::uint16_t(track_count++);
-				clip.routes[source] = dest;
-			}
-			reserved[dest].emplace(clip.start, std::pair{end, clip.id});
 		}
 	}
-	return {};
+	if (conflicts.empty())
+		return {};
+
+	// Reuse only dedicated route destinations. Never borrow an unrelated
+	// song track, even if it happens to be silent during the conflict.
+	using gap = std::pair<tick_type, std::uint16_t>; // exclusive end, track
+	std::multimap<tick_type, gap> pending;
+	std::set<gap> available;
+	if (!routed_tracks.empty())
+	{
+		ensure_note_order();
+		for (const auto& [_, note] : edited_notes)
+			routed_tracks.erase(note.track_index);
+		for (const auto& [_, sources] : occupied)
+			for (const auto source : sources)
+				routed_tracks.erase(source);
+		for (const auto track : routed_tracks)
+		{
+			const auto raw = raw_track_events.find(track);
+			if (base_indices_by_track.contains(track) || (raw != raw_track_events.end() && !raw->second.empty()))
+				continue;
+			tick_type start = 0;
+			for (const auto& [begin, window] : reserved.at(track))
+			{
+				if (start < begin)
+					pending.emplace(start, gap{begin, track});
+				start = window.first;
+			}
+			if (start < pattern_tick_limit)
+				pending.emplace(start, gap{pattern_tick_limit, track});
+		}
+	}
+
+	// Sweep by song time, choosing the shortest available gap that fits.
+	// The unused tail can be claimed as soon as this clip ends. Both queues
+	// are ordered so even a large stack of simultaneous clips avoids rescans.
+	std::stable_sort(conflicts.begin(), conflicts.end(), [](const reroute& a, const reroute& b)
+	{
+		return a.clip->start < b.clip->start;
+	});
+	for (const auto& move : conflicts)
+	{
+		const auto start = move.clip->start;
+		while (!pending.empty() && pending.begin()->first <= start)
+		{
+			available.insert(pending.begin()->second);
+			pending.erase(pending.begin());
+		}
+		while (!available.empty() && available.begin()->first <= start)
+			available.erase(available.begin());
+		auto found = available.lower_bound({move.end, 0});
+		if (found == available.end())
+		{
+			if (track_count >= all_tracks)
+				throw std::runtime_error("No free MIDI tracks remain. Move or trim the clips.");
+			found = available.emplace(pattern_tick_limit, std::uint16_t(track_count++)).first;
+		}
+		const auto [until, track] = *found;
+		available.erase(found);
+		move.clip->routes[move.source] = track;
+		if (move.end < until)
+			pending.emplace(move.end, gap{until, track});
+	}
+	return first_conflict;
 }
 
 midi_editor::tick_type midi_editor::pattern_length(std::uint64_t pattern) const
@@ -212,8 +299,7 @@ void midi_editor::resolve_playlist_conflicts()
 	std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 	auto next = arrangement;
 	auto count = tracks.size();
-	check_collisions(next, true, count);
-	if (count != tracks.size())
+	if (!check_collisions(next, true, count).empty())
 		commit_playlist(std::move(next), {}, count);
 }
 

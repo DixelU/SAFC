@@ -152,16 +152,44 @@ void midi_editor::for_each_arranged_note(F&& emit, bool include_backbone) const
 			});
 		}
 	}
+	// Build bounds lazily for the skipped prefix of each cropped source.
+	// Repeated short tails otherwise rescan every preceding note per clip.
+	constexpr auto block_size = loaded_note_data::block_size;
+	std::map<std::uint64_t, std::vector<tick_type>> block_ends;
 	for (const auto& clip : arrangement.clips)
 	{
 		if (!clip.pattern)
 			continue;
 		const auto duration = clip_duration(clip);
-		for (const auto& note : *arrangement.patterns.at(clip.pattern).notes)
+		const auto& notes = *arrangement.patterns.at(clip.pattern).notes;
+		auto first = notes.begin();
+		if (clip.offset && notes.size() >= block_size)
 		{
-			if (note.start_tick >= clip.offset + duration)
+			auto& ends = block_ends[clip.pattern];
+			while (std::size_t(notes.end() - first) >= block_size && first[block_size - 1].start_tick < clip.offset)
+			{
+				const auto block = std::size_t(first - notes.begin()) / block_size;
+				const auto next = first + block_size;
+				if (block == ends.size())
+				{
+					tick_type latest = 0;
+					for (auto it = first; it != next; ++it)
+						latest = std::max(latest, it->end_tick);
+					ends.push_back(latest);
+				}
+				// A sustained note can still sound when the slice begins.
+				if (ends[block] > clip.offset)
+					for (auto it = first; it != next; ++it)
+						if (const auto rendered = project_note(*it, clip, duration))
+							emit(*rendered);
+				first = next;
+			}
+		}
+		for (; first != notes.end(); ++first)
+		{
+			if (first->start_tick >= clip.offset + duration)
 				break; // All source rolls are sorted by onset.
-			if (const auto rendered = project_note(note, clip, duration))
+			if (const auto rendered = project_note(*first, clip, duration))
 				emit(*rendered);
 		}
 	}

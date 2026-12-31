@@ -175,10 +175,15 @@ track's pitches. Navigation also works while previewing a merge.
    every linked clip. Choose **Make unique** before editing just one occurrence.
    **Properties** changes the source name and length.
 
+Turning off **Select across tracks** or hiding **Playlist** keeps only the
+active track's notes selected. This also applies when returning from a
+pattern draft or restoring a selection with Undo.
+
 Clips reserve their full time range on every track with source notes, including
 rests. If another clip or a Backbone note overlaps, move or trim a clip, select
 notes and use **Move to this track** with cross-track selection enabled, or
-choose **Route to new tracks**. This last option preserves MIDI channels.
+choose **Route to new tracks**. SAFC reuses free time on dedicated routing
+tracks before adding another track. MIDI channels stay unchanged.
 
 **Save as...** stores the playlist in a playable MIDI once track overlaps are resolved.
 **Export MIDI...** writes a flat song. **Export pattern** writes the full source
@@ -201,8 +206,11 @@ whole song. Track names stay with their MIDI tracks.
 
 #### Compare patterns
 
-When linked copies disagree on load, SAFC preserves the differing clip as a
-variant. Pending reviews survive **Save as...**. Open **Compare...** and
+When linked copies disagree on load, SAFC groups identical changes to the
+same slice into one variant. Each clip keeps its placement and routing.
+For example, changing one of twelve identical repeats creates one pending
+review, even if the first repeat was edited. Pending reviews survive
+**Save as...**. Open **Compare...** and
 choose a pending pair or any two patterns. For a cropped repeat, the roll
 shows only the corresponding slice of the original.
 

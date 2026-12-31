@@ -81,6 +81,8 @@ if(SAFC_BUILD_VISUAL_BENCHMARKS)
 	target_link_libraries(safc-visual-benchmark PRIVATE safc_imgui_core)
 	add_executable(safc-editor-load-benchmark ../tests/editor_load_benchmark.cpp)
 	target_link_libraries(safc-editor-load-benchmark PRIVATE safc_imgui_core)
+	add_executable(safc-midi-pattern-benchmark ../tests/midi_pattern_benchmark.cpp)
+	target_link_libraries(safc-midi-pattern-benchmark PRIVATE safc_imgui_core)
 endif()
 
 if(BUILD_TESTING)

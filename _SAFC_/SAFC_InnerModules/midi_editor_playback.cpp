@@ -3,6 +3,7 @@
 #include "midi_editor_internal.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -23,7 +24,9 @@ struct midi_editor::editor_event_source::snapshot_data
 		notes(std::move(edits)), controls(std::move(events)), tempo(std::move(tempos)),
 		suppressed(std::move(excluded)), ppqn(division ? division : 480)
 	{
-		std::sort(notes.begin(), notes.end());
+		// Consecutive linked repeats often arrive in playback order already.
+		if (!std::is_sorted(notes.begin(), notes.end()))
+			std::sort(notes.begin(), notes.end());
 
 		std::stable_sort(controls.begin(), controls.end(),
 			[](const control_ev& a, const control_ev& b) { return a.tick < b.tick; });
@@ -490,7 +493,19 @@ std::unique_ptr<playback_event_source> midi_editor::make_playback_source() const
 
 	ensure_note_order();
 	std::vector<piano_note> notes_copy;
-	notes_copy.reserve(edited_notes.size());
+	// Full clips contribute an exact count. Avoid repeatedly reallocating
+	// their expanded notes, but never reserve an entire source for a crop.
+	std::size_t count = edited_notes.size();
+	for (const auto& clip : arrangement.clips)
+	{
+		if (!clip.pattern || clip.offset || clip.length)
+			continue;
+		const auto size = arrangement.patterns.at(clip.pattern).notes->size();
+		if (size > notes_copy.max_size() - count)
+			throw std::length_error("The arrangement is too large for a playback snapshot.");
+		count += size;
+	}
+	notes_copy.reserve(count);
 	// An untouched Backbone can keep sharing the large immutable base.
 	// Use the same clipping and routing for playback, video and disk.
 	const bool share_base = !backbone_changed();

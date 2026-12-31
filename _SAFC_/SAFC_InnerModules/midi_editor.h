@@ -871,6 +871,7 @@ public:
 		select_mode mode = select_mode::replace);
 	void select_note(note_id_type id, select_mode mode = select_mode::replace);
 	void clear_selection();
+	void keep_active_track_selection();
 	void set_selected_ids(std::set<note_id_type> ids);
 	std::set<note_id_type> get_selected_ids() const;
 
@@ -1224,7 +1225,7 @@ private:
 	std::vector<note_id_type> selected_ids_vector() const;
 
 	// Drop selected ids whose notes no longer exist (after undo of an insert etc.)
-	void prune_selection();
+	void prune_selection(std::uint16_t track = all_tracks);
 	void mark_dirty();
 
 	// For edits that cannot change note geometry (velocity, raw/meta events):

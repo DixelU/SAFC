@@ -625,19 +625,29 @@ std::vector<midi_editor::note_id_type> midi_editor::selected_ids_vector() const
 	return result;
 }
 
-void midi_editor::prune_selection()
+void midi_editor::prune_selection(std::uint16_t track)
 {
 	if (selected_notes.empty())
 		return;
 
-	note_selection alive;
-	for (const auto id : selected_notes)
+	// Compact in place. A cross-track selection can include millions of IDs.
+	auto& selection = selected_notes;
+	std::erase_if(selection.ids, [&](note_id_type id)
 	{
-		if (find_note_by_id(id))
-			alive.insert(id);
+		if (!selection.contains(id))
+			return true;
+		const auto* n = find_note_by_id(id);
+		if (n && (track == all_tracks || n->track_index == track))
+			return false;
+		selection.bits[id >> 6] &= ~(std::uint64_t(1) << (id & 63));
+		return true;
+	});
+	selection.stale_ids.clear();
+	if (selection.live_count != selection.ids.size())
+	{
+		selection.live_count = selection.ids.size();
+		selection.version = note_selection::next_version();
 	}
-
-	selected_notes.swap(alive);
 }
 
 void midi_editor::mark_dirty()
@@ -886,6 +896,12 @@ void midi_editor::clear_selection()
 {
 	std::lock_guard<std::recursive_mutex> lock(editor_mutex);
 	selected_notes.clear();
+}
+
+void midi_editor::keep_active_track_selection()
+{
+	std::lock_guard<std::recursive_mutex> lock(editor_mutex);
+	prune_selection(active_track);
 }
 
 void midi_editor::set_view_range(tick_type start, tick_type duration)

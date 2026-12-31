@@ -258,7 +258,8 @@ struct midi_editor::pattern_codec
 		};
 		std::vector<event_run> runs;
 		// Only changed instances need to retain a per-event override.
-		std::map<tick_type, std::map<std::size_t, const raw_event*>> changed_events;
+		using event_changes = std::map<std::size_t, const raw_event*>;
+		std::map<tick_type, event_changes> changed_events;
 
 		std::size_t read(std::uint16_t track, const raw_event& ev, std::span<raw_event> following)
 		{
@@ -511,6 +512,10 @@ struct midi_editor::pattern_codec
 
 		const interval* owner(const piano_note& n) const
 		{
+			// Only Backbone can contain a zero-tick pair. At a shared edge
+			// the writer emits it before the new clip's positive-length attacks.
+			if (n.start_tick == n.end_tick)
+				return nullptr;
 			auto track = timeline.find(n.track_index);
 			if (track == timeline.end())
 				return nullptr;
@@ -523,6 +528,124 @@ struct midi_editor::pattern_codec
 			return &it->second;
 		}
 	};
+
+	struct observed_clip
+	{
+		std::vector<std::size_t> notes;
+		std::size_t repeat_of = 0; // Earlier playlist index, or zero for a representative.
+	};
+
+	// The same source window can appear on different physical tracks. Compare
+	// logical notes in clip time, using the existing note indices as the key.
+	// A strict majority can replace an edited first witness. The E records
+	// already establish the source events, so only notes participate in voting.
+	static void group_repeats(const pattern_catalog& data, const std::vector<piano_note>& flat,
+		std::vector<observed_clip>& observed, std::map<tick_type, pattern_witnesses>& windows)
+	{
+		const auto& clips = data.playlist.clips;
+		using window = std::tuple<tick_type, tick_type, tick_type>;
+		std::map<window, std::vector<std::size_t>> groups;
+		for (std::size_t i = 1; i < clips.size(); ++i)
+		{
+			const auto& c = clips[i];
+			// An explicit duration and a clip following the source end must
+			// remain independently relinkable even if they play the same ticks.
+			groups[{c.pattern, c.offset, c.length}].push_back(i);
+		}
+
+		using changes = pattern_catalog::event_changes;
+		const changes unchanged;
+		using performance = std::pair<std::size_t, const changes*>;
+		auto performance_less = [](const performance& a, const performance& b)
+		{
+			if (a.first != b.first)
+				return a.first < b.first;
+			if (a.second == b.second)
+				return false;
+			// The source, window and event index already fix tick and track.
+			return std::lexicographical_compare(a.second->begin(), a.second->end(),
+				b.second->begin(), b.second->end(), [](const auto& x, const auto& y)
+				{
+					return std::tie(x.first, x.second->bytes) < std::tie(y.first, y.second->bytes);
+				});
+		};
+
+		std::map<tick_type, tick_type> elected;
+		for (const auto& [key, members] : groups)
+		{
+			if (members.size() < 2)
+				continue;
+			const auto& info = data.sources.at(std::get<0>(key));
+			// Only note-bearing tracks participate in the inverse. Routes on
+			// event-only tracks may legitimately share a destination.
+			std::map<std::size_t, std::map<std::uint16_t, std::uint16_t>> inverse;
+			auto note_key = [&](std::size_t i, std::size_t index)
+			{
+				const auto& c = clips[i];
+				const auto& n = flat[index];
+				auto track = n.track_index;
+				if (!c.routes.empty())
+				{
+					const auto& routes = inverse.at(i);
+					if (auto it = routes.find(track); it != routes.end())
+						track = it->second;
+				}
+				// File order is normally track, release, then attack.
+				return std::tuple{track, n.end_tick - c.start, n.start_tick - c.start,
+					n.key, n.channel, n.velocity};
+			};
+			auto notes_less = [&](std::size_t a, std::size_t b)
+			{
+				const auto& x = observed[a].notes;
+				const auto& y = observed[b].notes;
+				if (x.size() != y.size())
+					return x.size() < y.size();
+				for (std::size_t i = 0; i < x.size(); ++i)
+				{
+					const auto left = note_key(a, x[i]), right = note_key(b, y[i]);
+					if (left != right)
+						return left < right;
+				}
+				return false;
+			};
+			std::map<std::size_t, std::size_t, decltype(notes_less)> votes(notes_less);
+			std::map<performance, std::size_t, decltype(performance_less)> copies(performance_less);
+			for (auto i : members)
+			{
+				const auto& c = clips[i];
+				if (!c.routes.empty())
+				{
+					auto& routes = inverse[i];
+					for (const auto& [src, dest] : c.routes)
+						if (info.occupied.contains(src))
+							routes.emplace(dest, src);
+				}
+				auto& indices = observed[i].notes;
+				auto less = [&](auto a, auto b) { return note_key(i, a) < note_key(i, b); };
+				if (!std::is_sorted(indices.begin(), indices.end(), less))
+					std::sort(indices.begin(), indices.end(), less);
+				const auto vote = votes.try_emplace(i, 0).first;
+				if (++vote->second > members.size() / 2 && !info.full && vote->first != members.front())
+					elected.emplace(clips[members.front()].id, clips[vote->first].id);
+
+				auto representative = vote->first;
+				if (!data.changed_events.empty())
+				{
+					const auto it = data.changed_events.find(c.id);
+					const auto* edits = it == data.changed_events.end() ? &unchanged : &it->second;
+					representative = copies.try_emplace(performance{representative, edits}, i).first->second;
+				}
+				if (representative != i)
+					observed[i].repeat_of = representative;
+			}
+		}
+		// A single witness may cover multiple entries of the prefix maximum.
+		if (!elected.empty())
+			for (auto& [_, source] : windows)
+				for (auto& [start, witness] : source.by_start)
+					if (auto it = elected.find(witness.second); it != elected.end())
+						witness.second = it->second;
+	}
 
 	// Compare the actual MIDI events, not the reader's arbitrary pairing of
 	// overlapping releases. Sorting the two event sets separately also preserves
@@ -577,10 +700,6 @@ void midi_editor::append_pattern_tags(std::map<std::uint16_t, std::vector<raw_ev
 {
 	if (arrangement.patterns.empty())
 		return;
-	// A malformed catalog is left intact when opening the file as Backbone.
-	// Replace it only when saving a newly authored arrangement.
-	for (auto& entry : raw)
-		std::erase_if(entry.second, is_pattern_tag);
 	auto windows = pattern_codec::pattern_windows(arrangement);
 	std::map<tick_type, pattern_codec::pattern_tracks> occupied;
 	std::map<tick_type, std::size_t> counts;
@@ -719,25 +838,36 @@ void midi_editor::decode_pattern_tags()
 
 		auto& list = data.playlist;
 		auto windows = pattern_codec::pattern_windows(list);
-		std::map<tick_type, std::vector<std::size_t>> observed;
+		std::vector<pattern_codec::observed_clip> observed(list.clips.size());
 		auto& flat = base_notes();
 		for (std::size_t i = 0; i < flat.size(); ++i)
 		{
-			const auto* span = data.owner(flat[i]);
-			if (!span)
+			if (const auto* span = data.owner(flat[i]))
+				observed[std::size_t(span->clip - list.clips.data())].notes.push_back(i);
+		}
+		pattern_codec::group_repeats(data, flat, observed, windows);
+		for (std::size_t i = 1; i < list.clips.size(); ++i)
+		{
+			const auto& c = list.clips[i];
+			if (observed[i].repeat_of || observed[i].notes.empty())
 				continue;
-			const auto& c = *span->clip;
-			observed[c.id].push_back(i);
 			auto& info = data.sources.at(c.pattern);
 			if (info.full)
 				continue;
-			auto n = flat[i];
-			n.start_tick = n.start_tick - c.start + c.offset;
-			n.end_tick = n.end_tick - c.start + c.offset;
-			n.track_index = span->src;
-			n.id = 0;
-			if (windows.at(c.pattern).witness(n, list.patterns.at(c.pattern).length) == c.id)
+			const auto& candidates = windows.at(c.pattern);
+			const auto length = list.patterns.at(c.pattern).length;
+			for (auto index : observed[i].notes)
+			{
+				auto n = flat[index];
+				n.start_tick = n.start_tick - c.start + c.offset;
+				n.end_tick = n.end_tick - c.start + c.offset;
+				if (candidates.witness(n, length) != c.id)
+					continue;
+				if (!c.routes.empty())
+					n.track_index = data.owner(flat[index])->src;
+				n.id = 0;
 				info.notes->push_back(n);
+			}
 		}
 
 		// Prefix maxima let us skip entire earlier blocks for a short slice.
@@ -758,13 +888,24 @@ void midi_editor::decode_pattern_tags()
 
 		std::size_t variants = 0;
 		tick_type next = 1;
-		for (auto& c : list.clips)
+		for (std::size_t i = 1; i < list.clips.size(); ++i)
 		{
-			if (!c.pattern)
+			auto& c = list.clips[i];
+			if (const auto earlier = observed[i].repeat_of)
+			{
+				// The representative has already been checked. Retain this
+				// placement's independent song position and routing.
+				const auto pattern = list.clips[earlier].pattern;
+				if (pattern != c.pattern)
+				{
+					c.pattern = pattern;
+					c.offset = c.length = 0;
+				}
 				continue;
+			}
 			const auto& source = list.patterns.at(c.pattern);
 			const auto duration = c.length ? c.length : source.length - c.offset;
-			auto& actual = observed[c.id];
+			auto& actual = observed[i].notes;
 			if (!data.changed_events.contains(c.id) &&
 				pattern_codec::pattern_clip_matches(flat, c, duration, data.sources.at(c.pattern), actual))
 				continue;
@@ -801,10 +942,10 @@ void midi_editor::decode_pattern_tags()
 
 		// Commit only after the entire set has been validated. ID zero is
 		// reserved, and the MIDI loader assigns nonzero IDs to all flat notes.
-		if (!observed.empty())
+		if (observed.size() > 1)
 		{
 			for (const auto& entry : observed)
-				for (auto i : entry.second)
+				for (auto i : entry.notes)
 					flat[i].id = 0;
 			observed.clear();
 			// Release repeated copies before building the dense ID table. The

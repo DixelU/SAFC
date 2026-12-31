@@ -632,9 +632,40 @@ int main()
         const auto original_notes = saved->get_note_count();
         saved.reset();
 
+        // Leaving cross-track selection must preserve the active selection
+        // without letting Delete reach the other tracks, even after Undo.
+        auto delete_active_only = [&](const char* message)
+        {
+            key(ImGuiKey_Delete, false);
+            auto output_model = save();
+            const auto left = output_model->get_all_notes();
+            require(left.size() == 1 && left.front().track_index == ghost->track_index &&
+                left.front().key == ghost->key, message);
+            output_model.reset();
+            key(ImGuiKey_Z, true);
+        };
+        activate(editor_content->GetID("Playlist"));
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_A, true);
+        activate(editor_content->GetID("Select across tracks"));
+        io.AddKeyEvent(ImGuiMod_Alt, true);
+        key(ImGuiKey_V, false);
+        io.AddKeyEvent(ImGuiMod_Alt, false); frame();
+        delete_active_only("Disabling cross-track selection and ghosts let Delete remove hidden notes.");
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_A, true);
+        activate(editor_content->GetID("Playlist"));
+        delete_active_only("Hiding the playlist left a multi-track selection active.");
+        activate(editor_content->GetID("Playlist"));
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_A, true);
+        activate(editor_content->GetID("Extract pattern"));
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_Z, true);
+        delete_active_only("Undo of extraction restored a selection outside the active track.");
+
         // Exercise actual playlist widgets, including the change of document
         // while a shared source is being edited and the return to the song.
-        activate(editor_content->GetID("Playlist"));
         activate(editor_content->GetID("Select across tracks"));
         key(ImGuiKey_A, true);
         activate(editor_content->GetID("Extract pattern"));
@@ -770,6 +801,23 @@ int main()
         }
         fixture.reset();
         load_fixture(comparison_fixture);
+
+        // The song retains its own selection while editing a source. Changing
+        // scope in that source must also restrict the selection on return.
+        activate(editor_content->GetID("Select across tracks"));
+        key(ImGuiKey_A, true);
+        const ImVec2 source_label(lanes->DC.CursorStartPos.x + scaled(20.f),
+            lanes->DC.CursorStartPos.y + 1.5f * lane_height);
+        drag(source_label, source_label);
+        activate(playlist_id("Edit notes"));
+        probe(editor_content->GetID("Cancel pattern edits"), "Cancel pattern edits");
+        activate(editor_content->GetID("Select across tracks"));
+        activate(editor_content->GetID("Cancel pattern edits"));
+        delete_active_only("Returning from a draft reactivated hidden song notes.");
+        saved = save();
+        require(saved->get_note_count() == 3, "Undo after leaving a draft did not restore all Backbone notes.");
+        saved.reset();
+
         activate(editor_content->GetID("Compare..."));
         auto* compare = ImGui::FindWindowByName("Compare patterns");
         require(compare && compare->WasActive, "Pattern comparison did not open.");

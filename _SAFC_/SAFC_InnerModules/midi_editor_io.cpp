@@ -368,6 +368,12 @@ static constexpr midi_editor::base_type shard_prefix[] = {0xFF, 0x7F, 13, 0x7D, 
 static constexpr std::uint32_t shard_overhead = 1 + sizeof(shard_prefix) + 6;
 static constexpr midi_editor::base_type track_end_bytes[] = {0, 0xFF, 0x2F, 0};
 
+static bool is_split_header(std::span<const midi_editor::base_type> bytes)
+{
+	return bytes.size() == sizeof(shard_prefix) + 6 &&
+		std::memcmp(bytes.data(), shard_prefix, sizeof(shard_prefix)) == 0;
+}
+
 struct midi_editor::track_event_sink
 {
 	std::ostream* out;
@@ -591,8 +597,7 @@ void midi_editor::rejoin_split_tracks()
 		if (it == raw_track_events.end() || it->second.empty())
 			return {};
 		const auto& first = it->second.front();
-		if (first.tick || first.bytes.size() != sizeof(shard_prefix) + 6 ||
-			std::memcmp(first.bytes.data(), shard_prefix, sizeof(shard_prefix)) != 0)
+		if (first.tick || !is_split_header(first.bytes))
 			return {};
 		auto field = [&](std::size_t offset)
 		{
@@ -680,10 +685,17 @@ bool midi_editor::write_midi_from_notes(const std::wstring& filepath, bool tagge
 		notes_by_track[note.track_index].push_back(note);
 	});
 	auto raw = raw_track_events;
+	// Recovery keeps malformed split headers in the original raw stream.
+	// A new catalog or flat export describes today's physical tracks. Only
+	// write_midi_track may supply split headers for those tracks.
+	if (!tagged || !arrangement.patterns.empty())
+		for (auto& [id, events] : raw)
+			std::erase_if(events, [](const raw_event& ev)
+			{
+				return (!ev.tick && is_split_header(ev.bytes)) || is_pattern_tag(ev);
+			});
 	if (!tagged)
 	{
-		for (auto& [id, events] : raw)
-			std::erase_if(events, [](const auto& ev) { return is_pattern_tag(ev); });
 		for_each_pattern_event([&](const pattern_clip&, std::size_t, std::uint16_t track,
 			tick_type tick, const auto& bytes) { raw[track].push_back({tick, bytes}); });
 	}

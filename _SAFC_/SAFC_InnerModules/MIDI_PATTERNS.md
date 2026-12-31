@@ -2,6 +2,8 @@
 
 [Editor workflow](../imgui/README.md#patterns-and-playlist) · [Patterns and clips](midi_patterns.cpp) · [Codec](midi_pattern_codec.cpp) · [Event transfer](midi_pattern_events.cpp) · [Comparison](midi_pattern_comparison.cpp) · [Regression cases](../tests/midi_pattern_tests.cpp)
 
+[Open issues and performance checks](MIDI_PATTERN_FOLLOWUPS.md)
+
 **Save as...** writes one format-1 MIDI file. Ordinary MIDI events carry
 the performance, including each clip's notes, controllers and tempo changes.
 SAFC adds private records to reconstruct the editable sources, placements
@@ -40,6 +42,14 @@ events needs no reservation. A clip's track map routes both notes and events
 to song tracks. Unmapped tracks keep their numbers. Routing preserves MIDI
 channels, so sustain and other channel messages can still affect notes on
 different tracks.
+
+Automatic resolution reserves existing routes first and then unmodified
+placements. It assigns conflicts in start-time order to the earliest-ending
+free interval that can hold the entire clip, allocating a new track if needed.
+Touching windows can share a destination. A destination with a surviving
+route can be reused after reload if it has no independent Backbone content
+or directly placed source notes. A track with no remaining route has no
+record of its former purpose and is left alone.
 
 The permanent **Backbone** owns all remaining notes. It reserves only
 their sounding intervals. Its placement is baked into the MIDI and has
@@ -153,6 +163,10 @@ the same track and tick remains independent of the following run.
    warning. Unknown versions remain ordinary metadata.
 2. For each source note, choose one placement that reveals both endpoints
    unambiguously. Use the furthest right edge among qualifying starts.
+   Within a group with identical pattern ID, offset and length field, prefer
+   the note performance shared by strictly more than half the placements.
+   Otherwise keep the first witness. Compare on logical tracks in local
+   time. Full stored sources and stored event bytes remain authoritative.
    Boundaries created by trimming cannot establish the original attack or
    release. With the flag in `P` set to 0, supplemental `N` records retain
    notes that no placement fully reveals, including unplaced material.
@@ -161,7 +175,8 @@ the same track and tick remains independent of the following run.
    source note in `N`.
 3. Map witnessed notes back into source time. Thus `[1234][3456]` gives
    one six-step source. The common steps are counted once and intentional
-   duplicate notes retain their multiplicity.
+   duplicate notes retain their multiplicity. Zero-duration pairs remain
+   in Backbone even when they coincide with a new clip's first attack.
 4. Compare each placement's attacks and releases with its rendered notes,
    including attack velocities and multiplicity. Compare each message in
    a valid run byte for byte with the corresponding source entry. A changed
@@ -175,6 +190,10 @@ SAFC warns when it creates a variant. The new pattern holds the performed
 slice in local ticks, including the actual non-note messages. Its length is
 the clip's duration. The clip keeps its ID, song start and routing, switches
 to the new source and resets offset and length fields to zero.
+Copies of the same slice with identical logical notes and event changes
+share one variant and one pending review. Different offsets, explicit
+lengths and follow-to-end settings keep separate reviews so relinking
+preserves the original crop behavior.
 
 `M` keeps the comparison pending across saves. Its offset locates variant
 tick zero in the original. Its final flag is 1 if the original clip followed
@@ -217,7 +236,9 @@ These three fields are unsigned big-endian 16-bit integers. Parts are
 consecutive and numbered from zero. The reader validates all groups before
 rejoining them and interpreting pattern boundaries or event runs. An `R`
 record and its messages can span a split. Incomplete groups stay separate
-with a warning. Gaps beyond a four-byte MIDI delta use
+with a warning. Saving a new playlist or exporting flat after recovery
+discards obsolete split headers from the output. The writer adds fresh
+headers if the new output needs splitting. Gaps beyond a four-byte MIDI delta use
 `FF 7F 07 7D "SAFCG" 01` timing spacers.
 
 The small-cap regression exercises the same splitting path without a
