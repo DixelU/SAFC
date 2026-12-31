@@ -1,6 +1,6 @@
 # SAFC MIDI patterns, version 1
 
-[Editor workflow](../imgui/README.md#patterns-and-playlist) · [Codec](midi_pattern_codec.inl) · [Event transfer](midi_pattern_events.inl) · [Comparison](midi_pattern_comparison.inl) · [Regression cases](../tests/midi_pattern_tests.cpp)
+[Editor workflow](../imgui/README.md#patterns-and-playlist) · [Patterns and clips](midi_patterns.cpp) · [Codec](midi_pattern_codec.cpp) · [Event transfer](midi_pattern_events.cpp) · [Comparison](midi_pattern_comparison.cpp) · [Regression cases](../tests/midi_pattern_tests.cpp)
 
 **Save as...** writes one format-1 MIDI file. Ordinary MIDI events carry
 the performance, including each clip's notes, controllers and tempo changes.
@@ -205,8 +205,8 @@ keep the tagged MIDI for further editing.
 
 ## Large tracks
 
-The writer measures encoded bytes, including deltas and End of Track, before
-writing a chunk. Above `0xFFFFFFFF` bytes it partitions complete note pairs
+The [MIDI writer](midi_editor_io.cpp) measures encoded bytes, including deltas
+and End of Track, before writing a chunk. Above `0xFFFFFFFF` bytes it partitions complete note pairs
 and whole raw events across additional physical tracks. The file can have
 at most 65,535 physical tracks. An unrepresentable event or track count
 fails the save. The editor installs the output only after the write succeeds.

@@ -14,7 +14,7 @@ previous pass.
 | Location | Work performed | Decision |
 |---|---|---|
 | `SYNCore/SAFSYN/mastering.h`: `pending_`, `maximums_` | Stereo lookahead delay and sliding peak maximum, updated for every sample frame during live playback and mastered file rendering | Replace with contiguous windows allocated once for the configured lookahead |
-| `midi_editor.h`: `active_notes` | Pair note-on/off events in FIFO order while loading each MIDI track | Retain the deque: alternatives helped ordinary notes but regressed sustained overlaps |
+| [midi_editor_io.cpp](midi_editor_io.cpp) (`active_notes`) | Pair note-on/off events in FIFO order while loading each MIDI track | Retain the deque because alternatives sped up ordinary notes but slowed sustained overlaps |
 | `single_midi_info_collector.h`: `recent_note_hits` | One-second notes-per-second window, updated once per distinct tick during a file-analysis job | Retain the existing Boost deque with 64 KiB blocks; this is not the synth's analytic rendering mode |
 | `simple_player_video_export.cpp`: `audio_queue_`, `video_queue_` | Merge encoded-input samples by timestamp; bounded to 16 audio blocks and four video frames | Retain; operations occur per block/frame alongside buffer creation, copying and Media Foundation encoding |
 | `utility/include/background_worker.h`: `queue_` | Schedule whole load/save/playback jobs | Retain; this does not carry individual MIDI events or audio samples |

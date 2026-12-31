@@ -1,7 +1,86 @@
 #define NOMINMAX
 #include <Windows.h>
 
-#include "midi_editor.h"
+#include "midi_editor_internal.h"
+
+#include <algorithm>
+#include <cmath>
+
+struct midi_editor::meta_change_op : edit_operation
+{
+	// Keep only the affected event. A raw position preserves the order of
+	// simultaneous events, including controllers and SysEx.
+	struct entry
+	{
+		raw_event event;
+		std::size_t index;
+		std::optional<std::size_t> ordinal;
+
+		std::size_t locate(const std::vector<raw_event>& events, bool inserting);
+	};
+	std::uint16_t track;
+	std::optional<entry> before, after;
+
+	void apply(midi_editor& editor, std::optional<entry>& remove, std::optional<entry>& insert);
+	void execute(midi_editor& editor) override { apply(editor, before, after); }
+	void undo(midi_editor& editor) override { apply(editor, after, before); }
+	std::string description() const override { return "Edit Meta Event"; }
+};
+/** Replaces a controller range, rather than leaving old points between LFO samples. */
+struct midi_editor::raw_control_range_op : edit_operation
+{
+	std::uint16_t track;
+	control_lane lane;
+	std::uint8_t channel;
+	tick_type begin, end;
+	std::vector<raw_event> before;
+	std::vector<raw_event> after;
+
+	raw_control_range_op(std::uint16_t tr, control_lane ln, std::uint8_t ch,
+		tick_type first, tick_type last,
+		std::vector<std::pair<tick_type, std::uint16_t>> points)
+		: track(tr), lane(ln), channel(ch), begin(first), end(last)
+	{
+		for (const auto& [tick, value] : points)
+			after.push_back({tick, midi_editor::make_control_event_bytes(lane, channel, value)});
+	}
+
+	void remove_range(midi_editor& editor, bool capture)
+	{
+		auto& events = editor.raw_track_events[track];
+		if (capture)
+			before.clear();
+		events.erase(std::remove_if(events.begin(), events.end(), [&](const raw_event& ev)
+		{
+			std::uint16_t ignored = 0;
+			const bool match = ev.tick >= begin && ev.tick <= end &&
+				editor.decode_control_event(ev, lane, channel, ignored);
+			if (match && capture)
+				before.push_back(ev);
+			return match;
+		}), events.end());
+	}
+
+	void execute(midi_editor& editor) override
+	{
+		remove_range(editor, true);
+		auto& events = editor.raw_track_events[track];
+		events.insert(events.end(), after.begin(), after.end());
+		editor.sort_raw_track(track);
+		editor.mark_dirty_keep_order();
+	}
+
+	void undo(midi_editor& editor) override
+	{
+		remove_range(editor, false);
+		auto& events = editor.raw_track_events[track];
+		events.insert(events.end(), before.begin(), before.end());
+		editor.sort_raw_track(track);
+		editor.mark_dirty_keep_order();
+	}
+
+	std::string description() const override { return "LFO Controller"; }
+};
 
 const char* midi_editor::meta_event::validation_error() const
 {

@@ -148,7 +148,16 @@
     <ClCompile Include="..\JSON\JSON.cpp" />
     <ClCompile Include="..\JSON\JSONValue.cpp" />
     <ClCompile Include="..\app\project_model.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_editor.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_editor_notes.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_editor_events.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_editor_io.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_editor_playback.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\midi_editor_tools.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_patterns.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_pattern_comparison.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_pattern_events.cpp" />
+    <ClCompile Include="..\SAFC_InnerModules\midi_pattern_codec.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\safor.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\midi_diagnostics.cpp" />
     <ClCompile Include="..\SAFC_InnerModules\compressed_midi_event_source.cpp" />
@@ -236,11 +245,6 @@
     <ClInclude Include="editor_playlist.h" />
     <ClInclude Include="pattern_compare.h" />
     <ClInclude Include="pattern_event_transfer.h" />
-    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_events.inl" />
-    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_comparison.inl" />
-    <ClInclude Include="..\SAFC_InnerModules\midi_patterns.inl" />
-    <ClInclude Include="..\SAFC_InnerModules\midi_pattern_codec.inl" />
-    <ClInclude Include="..\SAFC_InnerModules\midi_track_writer.inl" />
     <ClInclude Include="meta_event_editor.h" />
     <ClInclude Include="folded_theme.h" />
     <ClInclude Include="birthday_notification.h" />
@@ -269,6 +273,7 @@
     <ClInclude Include="..\SAFC_InnerModules\fast_midi_checker.h" />
     <ClInclude Include="..\SAFC_InnerModules\midi_collection_threaded_merger.h" />
     <ClInclude Include="..\SAFC_InnerModules\midi_editor.h" />
+    <ClInclude Include="..\SAFC_InnerModules\midi_editor_internal.h" />
     <ClInclude Include="..\SAFC_InnerModules\midi_editor_integration.h" />
     <ClInclude Include="..\SAFC_InnerModules\midi_file_reader.h" />
     <ClInclude Include="..\SAFC_InnerModules\playback_event_source.h" />

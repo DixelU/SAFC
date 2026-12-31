@@ -27,7 +27,16 @@ add_library(safc_imgui_core STATIC
 	../JSON/JSON.cpp
 	../JSON/JSONValue.cpp
 	../app/project_model.cpp
+	../SAFC_InnerModules/midi_editor.cpp
+	../SAFC_InnerModules/midi_editor_notes.cpp
+	../SAFC_InnerModules/midi_editor_events.cpp
+	../SAFC_InnerModules/midi_editor_io.cpp
+	../SAFC_InnerModules/midi_editor_playback.cpp
 	../SAFC_InnerModules/midi_editor_tools.cpp
+	../SAFC_InnerModules/midi_patterns.cpp
+	../SAFC_InnerModules/midi_pattern_comparison.cpp
+	../SAFC_InnerModules/midi_pattern_events.cpp
+	../SAFC_InnerModules/midi_pattern_codec.cpp
 	../SAFC_InnerModules/safor.cpp
 	../SAFC_InnerModules/midi_diagnostics.cpp
 	../SAFC_InnerModules/compressed_midi_event_source.cpp

@@ -8,192 +8,124 @@ A memory-efficient MIDI piano roll editor that reads directly from memory-mapped
 
 ### Source layout
 
-- `midi_editor.h` contains the editor model and public interface.
-- `midi_editor_tools.cpp` contains Chopper, Flip, Claw, LFO, and reversible
-  preview implementation.
-- `imgui/editor_panel.cpp` contains the current ImGui piano-roll drawing and
-  interaction; `midi_editor_viewer.h` contains the legacy frontend.
-- `midi_editor_tools_ui.h/.cpp` contains score-tool callbacks and settings
-  window construction.
-- `simple_player_viewer.h` contains player visualization; playback remains in
-  `simple_player.h`, while its reusable SPSC queue comes from
-  `utility/include/buffered_queue_spsc.h`.
+Include [midi_editor.h](midi_editor.h) to use the editor's public API.
+The implementation is compiled into `safc_imgui_core`. The editor source
+files share private traversal templates through
+[midi_editor_internal.h](midi_editor_internal.h).
 
-File I/O and live playback-source generation remain in `midi_editor.h` for now.
-They share private parser/editor representation and should move after a
-deliberate private implementation boundary is introduced.
+| Implementation | Responsibility |
+| --- | --- |
+| [midi_editor.cpp](midi_editor.cpp) | Editor state, selection, viewport, track queries, undo and redo, sparse note indexes and filters |
+| [midi_editor_notes.cpp](midi_editor_notes.cpp) | Note edits and their reversible commands |
+| [midi_editor_events.cpp](midi_editor_events.cpp) | Tempo, controller events and conversions between ticks and elapsed time |
+| [midi_editor_tools.cpp](midi_editor_tools.cpp) | Metadata editing, Chopper, Flip, Claw, Glue, LFO and reversible previews |
+| [midi_editor_io.cpp](midi_editor_io.cpp) | Memory-mapped loading, note pairing, saving, track splitting and reassembly |
+| [midi_editor_playback.cpp](midi_editor_playback.cpp) | Playback snapshots, event streaming and seeking |
+| [midi_patterns.cpp](midi_patterns.cpp) | Pattern sources, playlist clips, routing and standalone pattern exchange |
+| [midi_pattern_events.cpp](midi_pattern_events.cpp) | Non-note event ownership, timing and transfers |
+| [midi_pattern_comparison.cpp](midi_pattern_comparison.cpp) | Note comparison, merging and relinking variants |
+| [midi_pattern_codec.cpp](midi_pattern_codec.cpp) | Embedded MIDI pattern records, validation and reconstruction |
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        midi_editor.h                            │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐ │
-│  │  Piano Roll     │  │   Functor       │  │   mmap-based    │ │
-│  │  Data Structure │  │   System        │  │   File I/O      │ │
-│  │                 │  │                 │  │                 │ │
-│  │  - piano_note   │  │  - insert_note  │  │  - mapped reader│ │
-│  │  - track_info   │  │  - delete_notes │  │  - Direct parse │ │
-│  │  - selection    │  │  - move_notes   │  │    from file    │ │
-│  │                 │  │  - resize_note  │  │                 │ │
-│  │                 │  │  - velocity_ch  │  │                 │ │
-│  │                 │  │  - quantize     │  │                 │ │
-│  └─────────────────┘  └─────────────────┘  └─────────────────┘ │
-│                                                                 │
-│  ┌─────────────────────────────────────────────────────────┐   │
-│  │              Undo/Redo Command System                   │   │
-│  └─────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              midi_editor_integration.h                          │
-│  ┌───────────────────────────────────────────────────────────┐ │
-│  │   Filter Adapters for single_midi_processor_2.h           │ │
-│  │                                                           │ │
-│  │   - editor_playback_filter (real-time)                    │ │
-│  │   - bulk_edit_filter (batch processing)                   │ │
-│  └───────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              single_midi_processor_2.h                          │
-│  ┌───────────────────────────────────────────────────────────┐ │
-│  │   Event Transforming Filters                              │ │
-│  │   - Applied during MIDI processing                        │ │
-│  │   - Keyed by event type (0x80-0xF0)                       │ │
-│  └───────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-```
+The [ImGui editor panel](../imgui/editor_panel.cpp) draws the piano roll and
+handles input. The [playlist](../imgui/editor_playlist.h) arranges linked
+clips. See [MIDI patterns](MIDI_PATTERNS.md) for the file format and recovery
+rules. [midi_editor_integration.h](midi_editor_integration.h) provides the
+optional filter adapters for `single_midi_processor_2.h`.
 
 ## Key Design Decisions
 
-### 1. Memory-Mapped File Reading
+### Memory-mapped loading and sparse edits
 
-Like `simple_player.h`, the editor reads MIDI data directly from memory-mapped files:
+The loader parses the mapped file directly. The editor builds a sorted note
+vector, separate non-note event lists and indexes for range queries. It keeps
+the input file mapped during editing. Choose a different output path when
+saving from the UI.
 
-```cpp
-std::unique_ptr<dixelu::memory_mapped_file_reader> mmap_file;
-```
+Each `midi_editor::piano_note` has 64-bit start and end ticks, a stable
+`note_id_type` (`std::size_t`), a 16-bit track index, key, velocity and
+channel. The dense ID lookup table stores one `note_id_type` per index.
+Changed or deleted base notes are suppressed by ID. Inserted and edited
+notes live in a sparse overlay, so one edit can leave the sorted base intact.
 
-**Benefits:**
-- Zero-copy file access
-- Minimal RAM usage for large files
-- Fast random access for piano roll queries
+Range queries use the base index, skip blocks whose notes have ended and
+check the current edits. If a large overlay slows down queries, **Compact
+history** folds the edits into a new sorted base and rebuilds the indexes.
+This discards undo and redo history while retaining note IDs, selection and
+the modified flag.
 
-**Trade-offs:**
-- File must remain open during editing
-- Not suitable for streaming from network
+### Commands and playback
 
-### 2. Loaded Base + Sparse Edit Overlay
+Undoable operations implement `midi_editor::edit_operation`. Each command
+supplies `execute()`, `undo()` and `description()`. The default `redo()`
+calls `execute()` again. The song and its playlist share a history. A pattern
+draft has its own history until **Apply to song** commits the updated source
+as one song edit.
 
-The editor keeps the loaded piano-roll notes in one time-sorted base vector while
-interactive changes are stored in a sparse overlay. Changed/deleted base-note IDs
-are suppressed without shifting or re-sorting the source vector:
-
-```cpp
-struct piano_note {
-    tick_type start_tick;
-    tick_type end_tick;
-    std::uint8_t key;
-    std::uint8_t velocity;
-    std::uint8_t channel;
-    std::uint8_t track_index;
-};
-```
-
-**Benefits:**
-- Average O(1) lookup and mutation for one-note insert/delete/move/undo
-- Easy piano roll rendering
-- Range queries remain binary-searched over the base and scan only session edits
-
-**Trade-offs:**
-- Duplicate storage (editor notes + mmap)
-- Four bytes per loaded note for the dense ID-to-base-index table
-- Saving/playback materializes the logical base-plus-overlay note sequence
-- The overlay grows with the number of distinct notes edited in a session, so
-  query cost rises after editing a large part of the score. **Compact history**
-  in the editor toolbar merges the overlay into a fresh sorted base, rebuilds
-  query indexes, drops the overlay hash tables and clears undo/redo history to
-  release its memory. Note ids, selection and the modified flag are preserved.
-
-### 3. Functor-Based Edit System
-
-All edits are functors implementing the command pattern:
-
-```cpp
-struct edit_operation {
-    virtual void execute(midi_editor&) = 0;
-    virtual void undo(midi_editor&) = 0;
-    virtual void redo(midi_editor&) = 0;
-};
-```
-
-**Benefits:**
-- Natural undo/redo support
-- Composable operations
-- Clear separation of concerns
-
-### 4. Filter Integration
-
-Editor operations can be translated to `single_midi_processor_2.h` filters:
-
-```cpp
-using filter_func_t = std::function<bool(
-    const data_iterator&,
-    const data_iterator&,
-    const data_iterator&,
-    single_track_data&)>;
-```
-
-**Benefits:**
-- Reuse existing processor infrastructure
-- Real-time edit application during playback
-- Batch processing support
+`make_playback_source()` captures the current performance. Playback can
+share the immutable base when the Backbone placement is unchanged. The
+snapshot includes sparse edits, rendered clips, channel messages and the
+tempo map. Subsequent edits leave an active snapshot unchanged.
 
 ## Usage Examples
 
 ### Basic Loading and Viewing
 
+Include `midi_editor.h` and `<stdexcept>` in the caller. This example reads
+the first four quarter notes across all tracks and includes the selection
+state for drawing.
+
 ```cpp
 midi_editor editor;
-editor.load_file(L"song.mid");
+if (!editor.load_file(L"song.mid"))
+    throw std::runtime_error("Could not load song.mid");
 
-// Set view to show first 4 beats
-editor.set_view_range(0, editor.get_ticks_per_beat() * 4);
-editor.set_view_keys(36, 96); // C2 to C7
+const auto beat = editor.get_ticks_per_beat();
+editor.set_view_range(0, beat * 4);
+editor.set_view_keys(36, 96);
 
-// Iterate visible notes
-for (auto it = editor.begin_notes(); it != editor.end_notes(); ++it) {
-    const auto& note = *it;
-    // Render note...
+std::vector<midi_editor::display_note> visible;
+editor.get_display_notes(visible, 0, beat * 4, 36, 96);
+for (const auto& row : visible) {
+    const auto& note = row.note;
+    // Draw the note using row.selected for its highlight.
 }
 ```
 
-### Edit Operations
+Use `get_notes_in_range()` if you only need notes. Both range queries include
+the edit overlay. The older `begin_notes()` and `end_notes()` iterators walk
+the loaded base within the time view. In a song the roll queries cover
+Backbone. Call `edit_pattern(id)` to get a roll in that pattern's local time.
+
+### Selection and edits
+
+`select_rect()` replaces the selection by default. It includes notes that
+intersect the half-open tick range and the inclusive key range. Omitting
+the track argument selects across tracks. Pass a track number to restrict
+the operation, or pass `midi_editor::all_tracks` explicitly when specifying
+`select_mode::add` or `select_mode::remove`.
 
 ```cpp
-// Insert note
-editor.insert_note(0, 480, 60, 100);
+const auto id = editor.insert_note(0, beat, 60, 100);
+editor.select_rect(0, beat * 4, 60, 72);
+editor.move_selected_notes(120, 2); // 120 ticks later and two semitones up
+editor.quantize_selected(120);      // A sixteenth note at 480 PPQN
 
-// Select and delete
-editor.set_selection(0, 480 * 4, 60, 72);
+editor.select_note(id);            // Select only the inserted note
 editor.delete_selected_notes();
-
-// Move selection
-editor.move_selected_notes(120, 2); // +120 ticks, +2 semitones
-
-// Quantize
-editor.quantize_selected(120); // 1/16 note grid
-
-// Undo/Redo
 editor.undo();
 editor.redo();
 ```
 
+In the UI, enable **Playlist** and **Select across tracks** to box-select
+notes on multiple tracks. Choose **Move to this track** to reassign them,
+or **Extract pattern** to create a linked source across the selected tracks.
+See [Patterns and playlist](../imgui/README.md#patterns-and-playlist) for
+clip placement and event transfers.
+
 ### Score tools
 
-The editor includes four undoable, selection-aware score tools. When there is
-no note selection they operate on the active track.
+The editor includes five undoable score tools. Note tools use the selection,
+or the active track when nothing is selected.
 
 - **Chopper (Alt+U)** splits notes using a beat subdivision, time multiplier,
   optional gap, and relative or absolute grid alignment.
@@ -204,24 +136,23 @@ no note selection they operate on the active track.
   back to its original duration.
 - **Glue (Ctrl+G, toolbar)** joins notes of one track, channel and key that
   overlap or touch into a single note spanning the chain, under the earliest
-  note's identity and velocity. It acts at once, without a preview window, on
-  the selection or on the whole active track; a glued selection is kept rather
-  than replaced, and the whole glue is one undo entry.
+  note's identity and velocity. Glue applies immediately in one undo step
+  and keeps the surviving notes selected when acting on a selection.
 - **LFO (Alt+O)** writes sine, triangle, or square modulation to the selected
-  bottom lane. Note velocity is applied to target notes; pitch bend, pan CC10,
-  and channel-volume CC7 are written as MIDI events over the selected or visible
+  bottom lane. Velocity applies to target notes. Pitch bend, pan CC10 and
+  channel volume CC7 are written as MIDI events over the selected or visible
   time range.
 
-Each shortcut opens a settings window with editable values, wheel increments,
-checkboxes, Accept, and Cancel. Settings update a reversible live preview in the
-piano roll. Accept turns that preview into one undo-history entry; Cancel restores
-the notes, controller events, selection, and dirty state from before the dialog.
+Chopper, Flip, Claw and LFO open a settings window with a reversible live
+preview. **Accept** commits one undo entry. **Cancel** restores the notes,
+controller events, selection and modified state from before the dialog.
 
-The bottom lane also edits the global tempo map. Tempo uses a logarithmic vertical
-scale spanning the complete MIDI Set Tempo range (about 3.576 to 60,000,000 BPM).
+The tempo lane edits Backbone tempo points in the song or local tempo points
+in a pattern draft. The logarithmic scale can span the complete MIDI Set
+Tempo range (about 3.576 to 60,000,000 BPM).
 Ctrl+wheel zooms the BPM scale around the cursor, Shift+wheel pans it, and
 Ctrl+Shift+wheel restores the full range. Space toggles playback from the visible
-start tick; Ctrl+S opens the edited-MIDI save workflow.
+start tick. Ctrl+S opens the edited-MIDI save workflow.
 
 ### Direct roll gestures
 
@@ -235,58 +166,52 @@ middle. The shorter piece from every cut is added to the selection (the left pie
 wins an exact tie), and the complete cut gesture is one undo entry. **P**, **E**,
 and **D** switch back to Draw, Select, and Erase respectively.
 
-The **Playback** tool (shortcut **Y**, FL Studio's playback cursor) sounds notes
-without editing them. A click sounds the visible notes under the pointer; while
-dragging, a note sounds once when the pointer crosses its start tick, never again
-while the pointer rests, and stops once the pointer leaves its span or the button
-is released. Ghost tracks take part while they are shown.
+The **Playback** tool (shortcut **Y**) sounds notes without editing them.
+A click sounds the visible notes under the pointer. During a drag, a note
+sounds once when the pointer crosses its start tick and stops when the
+pointer leaves its span or the button is released. Ghost tracks take part
+while they are shown.
 
-Middle-drag over the notes pans time and keys together (over the controller lane,
-time only); right-drag on the keyboard still scrolls keys alone.
+Middle-drag over the notes to pan time and keys together. Middle-drag over
+the controller lane to pan time only. Right-drag the keyboard to scroll keys.
 
-The ruler is labelled with clock time (m:ss.t, following the tempo map) by default;
-the **Time ruler** checkbox switches to bar.beat labels. Hovering the ruler shows
+The ruler uses clock time (m:ss.t, following the tempo map) by default.
+The **Time ruler** checkbox switches to bar.beat labels. Hovering the ruler shows
 bar, time and tick together, and the footer repeats them for the pointer position.
 
 The track list marks tracks that have notes inside the visible time and key range
-with a dot and counts them; **In view** hides the other tracks (the active track
-always stays listed). The marks are recomputed only when the view or the notes
-change.
+with a dot and counts them. **In view** hides other tracks except the active
+one. The marks are recomputed only when the view or the notes change.
 
-Editor playback starts with a short lead-in instead of the player's three-second
-run-up, and preparing the playback snapshot no longer replaces the editor with a
-progress screen: the roll stays drawn and editable, and transport progress is
-reported in the footer status line.
+Editor playback starts with a short lead-in. While the playback snapshot is
+being prepared, the roll stays editable and the footer reports progress.
 
 ### Integration with Processor
 
-```cpp
-// Create filter from editor state
-midi_editor_processor_integration::bulk_edit_filter filter;
+For batch processing, `midi_editor_integration.h` provides a filter adapter.
+The example uses explicit tick ranges, keys and zero-based MIDI channels.
 
-// Add modifications
+```cpp
+midi_editor_processor_integration::bulk_edit_filter filter;
 filter.add_velocity_change(0, 480, 60, 0, 100);
 filter.add_deletion(480, 960, 62, 0);
-
-// Apply during processing
-// processor.process_file(input, output, settings, { {0x90, filter} });
 ```
 
 ## Performance Characteristics
 
 | Operation | Time Complexity | Memory |
 |-----------|----------------|--------|
-| Load file | O(n log n) | O(n)* |
+| Load file | O(n log n) | O(n) |
 | Insert note | O(1) average | O(1) |
 | Delete note | O(1) average | O(1) |
 | Move notes | O(k) average | O(k) |
-| Query range | O(log n + v + e) | O(v) |
+| Query range | Binary search plus block checks, matching base notes and an overlay scan | O(v) |
 | Undo/Redo | O(k) | O(k) |
 | Save file | O(n log n) | O(n) |
 
-*n = loaded notes, k = affected notes, v = notes intersecting the viewport,
-e = sparse session edits
-*File mmap not counted in memory
+These estimates cover note processing. `n` counts loaded or rendered notes,
+`k` counts affected notes and `v` counts visible notes. Repeated clips
+increase the rendered count. Memory estimates exclude the mapped input.
 
 ## Memory Layout
 
@@ -298,7 +223,7 @@ Memory Map:
 │  │  Raw MIDI bytes                   │  │
 │  │  - MThd header                    │  │
 │  │  - MTrk chunks                    │  │
-│  │  - All events (compressed)        │  │
+│  │  - Encoded MIDI events            │  │
 │  └───────────────────────────────────┘  │
 └─────────────────────────────────────────┘
 
@@ -313,8 +238,8 @@ Editor State:
 │  │  vel    vel    vel                │  │
 │  └───────────────────────────────────┘  │
 │                                         │
-│  undo_stack (std::vector<op_ptr>)       │
-│  redo_stack (std::vector<op_ptr>)       │
+│  undo_stack / redo_stack                │
+│  raw_track_events / arrangement         │
 │  edited_notes / suppressed base ids     │
 │  compact selection bitset + dense ids   │
 └─────────────────────────────────────────┘
@@ -322,69 +247,54 @@ Editor State:
 
 ## Thread Safety
 
-The editor uses a mutex for write operations:
-
-```cpp
-std::mutex editor_mutex;
-
-bool load_file(const std::wstring& filepath) {
-    std::lock_guard<std::mutex> lock(editor_mutex);
-    // ...
-}
-```
-
-**Guidelines:**
-- Read operations (queries, iteration) are thread-safe
-- Write operations (edits, load, save) acquire the mutex
-- For UI integration, keep edits on the main thread
-- Playback can run on a separate thread using filters
+The editor locks edits, loading, saving and snapshot queries with a
+recursive mutex. Read references such as `playlist()` and `get_tracks()`
+on the owning thread between worker jobs. Keep iterators and references
+out of concurrent mutations. Use `get_display_notes()` for a copy that
+can be drawn after the lock is released. Playback consumes its own snapshot
+on a separate thread.
 
 ## Limitations and Future Work
 
 ### Current Limitations
 
-1. **No multi-track editing**: All notes are in a flat list
-2. **No sysex support**: System exclusive events are skipped
-3. **No running status optimization**: Save always writes full events
+- Loading and saving songs preserves SysEx. For pattern imports, enable
+  **Include events** to retain it. **Transfer events...** can move or copy
+  SysEx between patterns and Backbone. Live editor playback sends short
+  channel messages and uses the tempo map. It skips SysEx output.
+- The writer emits explicit status bytes for channel events. It does not
+  compress consecutive messages with running status.
+- The editor uses PPQN timing. It falls back to 480 PPQN when a file uses
+  SMPTE division or specifies a division of zero.
 
 ### Potential Enhancements
 
-1. **Incremental loading**: Load only visible portion of large files
-2. **Note grouping**: Group notes by chord/voice for smarter editing
-3. **Automation curves**: Support for CC event editing
-4. **MIDI effects**: Arpeggiator, chord generator as functors
-5. **Collaborative editing**: CRDT-based sync for multi-user
+1. Incremental loading of visible regions in large files
+2. Note grouping by chord or voice
+3. Additional interpolation options for controller curves
+4. Arpeggiator and chord generator tools
+5. Collaborative editing using CRDT-based synchronization
 
 ## Integration Checklist
 
-To integrate with your existing codebase:
-
-- [ ] Include `midi_editor.h` in your project
-- [ ] Create `midi_editor` instance
-- [ ] Call `load_file()` with MIDI path
-- [ ] Use query methods for piano roll rendering
-- [ ] Apply edits via operation methods
-- [ ] Optionally integrate with `single_midi_processor_2` via filters
-- [ ] Call `save_file()` to persist changes
-
-## File Structure
-
-```
-SAFC_InnerModules/
-├── midi_editor.h              # Core editor implementation
-├── midi_editor_integration.h  # Processor integration layer
-├── midi_editor_examples.cpp   # Usage examples
-└── MIDI_EDITOR.md             # This documentation
-```
+- [ ] Include [midi_editor.h](midi_editor.h) in the consuming source file.
+- [ ] Link `safc_imgui_core` from [CMake](../imgui/CMakeLists.txt), or compile
+      the editor and pattern sources listed above as individual translation
+      units. The [Visual Studio project](../imgui/SAFC2.vcxproj) already
+      includes these files.
+- [ ] Create a `midi_editor` instance and call `load_file()` with the MIDI path.
+- [ ] Query the visible notes and use the editor's edit operations.
+- [ ] Use `make_playback_source()` to audition the current arrangement.
+- [ ] Call `save_file()` to persist edits or `export_current()` to write a
+      copy without clearing the modified flag.
 
 ## Dependencies
 
-- C++17 or later (std::optional, structured bindings)
-- Windows API (used by the consolidated memory-mapped reader)
-- Shared utility and existing SAFC headers:
-  - `utility/include/memory_mapped_file_reader.h` (memory-mapped file reader)
-  - `single_midi_processor_2.h` (filter types)
-  - `single_midi_info_collector.h` (reference)
+The CMake frontend and its editor library use C++23 on Windows. Follow the
+[build instructions](../imgui/README.md#build-and-run) for submodules,
+vcpkg dependencies and the CMake or Visual Studio workflow. Both entry
+points use the shared utility headers, including
+`utility/include/memory_mapped_file_reader.h`.
 
 ## License
 
